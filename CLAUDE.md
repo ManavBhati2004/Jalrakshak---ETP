@@ -166,10 +166,13 @@ Every update is ONE commit = ONE version, tagged `vN` so it can be undone. v1–
   2. The usual gates and push. The commit gets an annotated tag: `git tag -a vN -m "vN (<date>, <type>)\n\n<summary>"`, then push `main` AND the tag to both remotes (`git push origin main vN`, `git push inception main vN`). Rules still deploy first when they changed.
   3. Add the version to `VERSIONS.md`.
 - **Undoing (only when the user asks), back to vK:**
-  1. Fastest, by the user: each Vercel project → Deployments → an earlier deployment → **Instant Rollback**.
+  1. Fastest, by the user: each Vercel project → Production Deployment tile → **Instant Rollback**. On the free (Hobby) plan this goes back to the **immediately previous** deployment only. Afterwards Vercel stops auto-assigning production, so **later pushes do NOT go live** until someone clicks **Manage** on the Production Deployment tile → selects a deployment → **Confirm**. Check for this before assuming a push went live.
   2. Code: on `main`, `git revert --no-commit vK..HEAD`, check `git diff vK --stat` is empty, commit "Roll back to vK" as the NEXT version (tag it), push both remotes. History is kept, so an undone update can be brought back the same way. Locally, `rm -rf .next` before building an older version, or stale route types fail the type check.
   3. Rules: compare the live rules with vK's `firestore.rules` (`D:\projects\ETP-QA\scratch\live-rules.cjs`). Keep newer rules that only protect what vK doesn't use; deploy vK's rules only if they are part of the problem. Say which.
-  4. Data, only if an update damaged it: `D:\projects\ETP-QA\scratch\restore-backup.cjs` from the backup taken before that update. It targets the local emulator by default. A live restore needs `--live --confirm=<backup folder> --only=<document paths>` and the user's confirmation of exactly those records.
+  4. Data, only if an update damaged it: `D:\projects\ETP-QA\scratch\restore-backup.cjs` from the backup taken before that update. It targets the local emulator by default.
+     - **Preview first:** `--live --dry-run` (read-only) lists every record whose live copy changed or disappeared since the backup. Show that list to the user.
+     - **The live restore** then needs `--live --confirm=<backup folder> --only=<the confirmed paths>`. Records created after the backup are never touched.
+     - **Logins:** `auth-users.json` holds every login's uid, email and password hash. Restoring them keeps the same uids; keeping the passwords needs the project's password-hash settings from the Firebase console. Otherwise the Monitoring Body resets the passwords. This has not been rehearsed.
 - **Rehearse a restore:** `e2e-restore-rehearsal.mjs <backup folder>` loads a backup into the emulators and checks the app shows it. It never touches the live project.
 
 ## Common tasks
