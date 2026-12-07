@@ -157,6 +157,21 @@ firebase.json / firestore.indexes.json / .firebaserc   Firebase CLI config (inde
 - **Firebase project:** `jalrakshak-etp` (region asia-south1, Spark/free), owned by the `inceptionretreats@gmail.com` Google account. Deploy rules with `firebase deploy --only firestore:rules` or the Firebase MCP; verify live with the MCP read tools.
 - Commit style: end messages with the `Co-Authored-By: Claude ...` trailer; only commit/push when asked. Currently the workflow commits directly to `main`.
 
+## Versions & rollback
+
+Every update is ONE commit = ONE version, tagged `vN` so it can be undone. v1–v49 were tagged on 2026-12-07 from the version log (`D:\projects\ETP-QA\VERSIONS.md`, kept outside the repo).
+
+- **Releasing version N:**
+  1. Read-only backup of the live data first: `node D:\projects\ETP-QA\scratch\backup-live.cjs vN-before` → `D:\projects\ETP-QA\backups\vN-before-<date>\` (`documents.jsonl` = every Firestore document with its exact field types, `firestore.rules`, `auth-users.json` = Firebase's login export, `manifest.json` with counts). Backups hold client data and password hashes: **never commit them**.
+  2. The usual gates and push. The commit gets an annotated tag: `git tag -a vN -m "vN (<date>, <type>)\n\n<summary>"`, then push `main` AND the tag to both remotes (`git push origin main vN`, `git push inception main vN`). Rules still deploy first when they changed.
+  3. Add the version to `VERSIONS.md`.
+- **Undoing (only when the user asks), back to vK:**
+  1. Fastest, by the user: each Vercel project → Deployments → an earlier deployment → **Instant Rollback**.
+  2. Code: on `main`, `git revert --no-commit vK..HEAD`, check `git diff vK --stat` is empty, commit "Roll back to vK" as the NEXT version (tag it), push both remotes. History is kept, so an undone update can be brought back the same way. Locally, `rm -rf .next` before building an older version, or stale route types fail the type check.
+  3. Rules: compare the live rules with vK's `firestore.rules` (`D:\projects\ETP-QA\scratch\live-rules.cjs`). Keep newer rules that only protect what vK doesn't use; deploy vK's rules only if they are part of the problem. Say which.
+  4. Data, only if an update damaged it: `D:\projects\ETP-QA\scratch\restore-backup.cjs` from the backup taken before that update. It targets the local emulator by default. A live restore needs `--live --confirm=<backup folder> --only=<document paths>` and the user's confirmation of exactly those records.
+- **Rehearse a restore:** `e2e-restore-rehearsal.mjs <backup folder>` loads a backup into the emulators and checks the app shows it. It never touches the live project.
+
 ## Common tasks
 
 - **Add a field to a unit:** update `Industry` in `lib/types.ts`, the `RegisterInput` + `registerIndustry` in `lib/store/data.ts`, and the form(s) in `app/register/page.tsx` (public) and/or `app/dashboard/industries/register/page.tsx` (admin). Keep type fields optional if only one form supplies them.
