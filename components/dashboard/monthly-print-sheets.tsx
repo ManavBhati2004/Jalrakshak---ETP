@@ -2,7 +2,7 @@
 
 import type { EtpEntry, Industry } from "@/lib/types";
 import { WATER_METERS, ENERGY_METERS, RO_GRAND_TOTAL_EXCLUDES_PERMEATE_COMMON } from "@/lib/constants";
-import { round2, kgToMt, authorisedQuantities, formatAuthorisedQuantities } from "@/lib/data/etp-calc";
+import { round2, kgToMt, formatAuthorisation, saltAuthorisation, sludgeAuthorisation } from "@/lib/data/etp-calc";
 import { daysInMonth, ledgerRollup } from "@/lib/data/monthly";
 import { formatNumber, formatDate } from "@/lib/utils";
 
@@ -160,11 +160,13 @@ function LedgerGrid({ industry, month, dates, byDate, sludgeDisposalKg }: { indu
         </tbody>
       </table>
       <p className="mps-note">
-        Authorised quantity (ETP sludge): {authorisedQuantities(industry).perDay || authorisedQuantities(industry).perYear ? formatAuthorisedQuantities(industry, "MT") : "—"}
+        Authorised quantity (ETP sludge): {formatAuthorisation(sludgeAuthorisation(industry), "MT", "—")}
         <br />
         Sum of Disposal During Month: {mt(sludgeDisposalKg)} MT
         <br />
-        MEE-salt authorisation: not configured. Exact Initial/Final meter readings are in the Excel workbook download.
+        Authorised quantity (MEE salt): {formatAuthorisation(saltAuthorisation(industry), "MT", "not configured")}
+        <br />
+        Exact Initial/Final meter readings are in the Excel workbook download.
       </p>
     </section>
   );

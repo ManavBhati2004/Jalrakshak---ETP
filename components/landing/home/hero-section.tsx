@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { motion } from "framer-motion";
-import { ArrowRight, ShieldCheck } from "lucide-react";
+import { ArrowRight, Factory, ShieldCheck } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { AnimatedCounter } from "@/components/shared/animated-counter";
 import { HERO_STATS } from "@/lib/constants";
@@ -44,6 +44,12 @@ export function HeroSection() {
             <Link href="/login">
               Enter Command Center
               <ArrowRight className="h-4 w-4 transition-transform group-hover:translate-x-1" />
+            </Link>
+          </Button>
+          <Button asChild size="lg" variant="outline" className="h-12 gap-2 rounded-full border-teal-200 bg-white/80 px-7 text-base font-semibold backdrop-blur">
+            <Link href="/register">
+              <Factory className="h-4 w-4" />
+              Register Factory
             </Link>
           </Button>
         </div>

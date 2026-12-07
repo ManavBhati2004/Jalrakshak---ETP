@@ -2,30 +2,35 @@
 
 import { useState } from "react";
 import Link from "next/link";
-import { BadgeCheck, Pencil } from "lucide-react";
+import { BadgeCheck, Pencil, TriangleAlert } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { StatusBadge } from "@/components/shared/status-badge";
 import { decideRegistration } from "@/lib/data/registration-ops";
-import { registrationStatusOf } from "@/lib/data/registration";
+import { registrationStatusOf, type RegistrationCompleteness } from "@/lib/data/registration";
+import { RegistrationChecklist } from "@/components/dashboard/registration-status";
 import { REGISTRATION_STATUS_LABELS, type Industry, type RegistrationReview } from "@/lib/types";
 import { formatDate } from "@/lib/utils";
 
 /**
  * A unit's registration status, its latest decision, and - for a submitted registration - Approve
  * and Reject. Rejecting needs a remark; a rejected registration is corrected and resubmitted from
- * the edit form.
+ * the edit form. An incomplete registration can still be approved: what it lacks is listed above
+ * the buttons, and the officer decides.
  */
 export function RegistrationReviewBlock({
   industry,
   review,
   loaded,
   failed,
+  completeness,
 }: {
   industry: Industry;
   review: RegistrationReview | null;
   loaded: boolean;
   failed: boolean;
+  /** Undefined while the unit's documents load; null if they could not be read. */
+  completeness?: RegistrationCompleteness | null;
 }) {
   const [remark, setRemark] = useState("");
   const [busy, setBusy] = useState<"APPROVED" | "REJECTED" | null>(null);
@@ -73,6 +78,18 @@ export function RegistrationReviewBlock({
 
       {status === "SUBMITTED" ? (
         <div className="mt-3 space-y-2">
+          {completeness && !completeness.complete ? (
+            <div data-testid="still-missing" className="rounded-lg border border-amber-300 bg-amber-50 p-2.5">
+              <p className="mb-2 flex items-center gap-1.5 text-xs font-semibold text-amber-900">
+                <TriangleAlert className="h-3.5 w-3.5 shrink-0" /> Still missing: {completeness.missing.length} item{completeness.missing.length === 1 ? "" : "s"}. You can still approve; the unit then shows as Approved but Incomplete.
+              </p>
+              <RegistrationChecklist missing={completeness.missing} />
+            </div>
+          ) : completeness === null ? (
+            <p className="text-xs text-muted-foreground">Whether its details and documents are complete could not be checked.</p>
+          ) : completeness ? (
+            <p className="text-xs font-medium text-emerald-600">Every detail, both authorizations and the three documents are in.</p>
+          ) : null}
           <textarea
             value={remark}
             onChange={(e) => setRemark(e.target.value.slice(0, 500))}

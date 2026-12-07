@@ -4,8 +4,10 @@
    - registrationDrafts/{id}: unfinished registrations, shared by the officers. Never a password;
      `rev` steps by one on every save and the rules refuse a save from an older copy.
    - registrationReviews/{industryId}: the latest decision on a registered unit. Only the
-     Monitoring Body writes it; the unit may read its own. Decisions and resubmissions run in one
-     transaction with the unit's document (patchTenantSlice), so the two never disagree.
+     Monitoring Body decides; the unit may read its own, and may send a rejected registration back
+     for review. Decisions and resubmissions run in one transaction with the unit's document
+     (patchTenantSlice), so the two never disagree.
+   - A factory's own registration details (saveOwnRegistration): only the fields it changed.
    ============================================================ */
 
 import {
@@ -24,8 +26,9 @@ import {
   type Unsubscribe,
 } from "firebase/firestore";
 import { auth, db } from "@/lib/firebase";
-import { patchTenantSlice, TenantTxAbort } from "@/lib/data/tenant-tx";
+import { createUnitIfFree, patchTenantSlice, TenantTxAbort } from "@/lib/data/tenant-tx";
 import type { IndustrySlice } from "@/lib/data/firestore-storage";
+import { buildNewUnit, buildNewUnitSlice, type NewUnitInput } from "@/lib/data/unit-records";
 import {
   applyRegistrationEdit,
   approveInSlice,
@@ -161,18 +164,24 @@ export function subscribeRegistrationReviews(onData: (byUnit: Record<string, Reg
 }
 
 /**
- * Record that a new unit's registration was submitted, by whom and when. Best effort: without the
- * record the unit still counts as Submitted (it is pending).
+ * The Monitoring Body registers a unit: its document, owned by `ownerUid` (the login just created),
+ * and its SUBMITTED record, in one transaction - under the next free id, never over an existing
+ * unit (see createUnitIfFree).
  */
-export async function markRegistrationSubmitted(industryId: string): Promise<boolean> {
+export async function createRegisteredUnit(input: NewUnitInput, ownerUid: string): Promise<{ ok: true; id: string; name: string } | { ok: false; error: string }> {
   const user = auth.currentUser;
-  if (!user?.email) return false;
-  try {
-    await setDoc(reviewRef(industryId), { status: "SUBMITTED", remark: "", at: serverTimestamp(), byUid: user.uid, byEmail: user.email });
-    return true;
-  } catch {
-    return false;
-  }
+  const email = user?.email;
+  if (!user || !email) return { ok: false, error: SESSION_EXPIRED };
+  const now = new Date().toISOString();
+  const res = await createUnitIfFree((id) => ({ slice: buildNewUnitSlice(buildNewUnit(id, input, now)), ownerUid }), {
+    also: (tx, id) => tx.set(reviewRef(id), { status: "SUBMITTED", remark: "", at: serverTimestamp(), byUid: user.uid, byEmail: email }),
+  });
+  return res.ok ? { ok: true, id: res.id, name: input.name } : res;
+}
+
+/** Live view of the signed-in factory's own registration decision (null: none on record). */
+export function subscribeOwnRegistrationReview(industryId: string, onData: (review: RegistrationReview | null) => void, onError: () => void): Unsubscribe {
+  return onSnapshot(reviewRef(industryId), (snap) => onData(reviewFrom(snap)), onError);
 }
 
 const label = (s: RegistrationStatus) => REGISTRATION_STATUS_LABELS[s].toLowerCase();
@@ -252,4 +261,55 @@ export async function saveRegistrationEdit(
   if (!res.ok) return res;
   if (failure) return { ok: false, error: failure };
   return { ok: true };
+}
+
+/* ---------------- A factory's own registration ---------------- */
+
+/**
+ * A factory saves its own registration details: only the fields it changed, refused if one of them
+ * was changed elsewhere since the page opened (see applyRegistrationEdit). The decision on its
+ * registration is untouched: an approved registration stays approved.
+ */
+export async function saveOwnRegistration(
+  industryId: string,
+  edit: { values: RegistrationValues; snapshot: RegistrationValues; changed: readonly RegistrationKey[] },
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  if (!auth.currentUser) return { ok: false, error: SESSION_EXPIRED };
+  if (!edit.changed.length) return { ok: true };
+  let failure: string | null = null;
+  const res = await patchTenantSlice(industryId, (slice) => {
+    failure = null; // reset per attempt: Firestore may re-run this on contention
+    const r = applyRegistrationEdit(slice, edit);
+    if (!r.ok) {
+      failure = r.error;
+      return { next: null, result: null };
+    }
+    return { next: r.slice, result: null };
+  });
+  if (!res.ok) return res;
+  if (failure) return { ok: false, error: failure };
+  return { ok: true };
+}
+
+/** A factory sends its rejected registration back to the Monitoring Body for review. */
+export async function resubmitOwnRegistration(industryId: string): Promise<{ ok: true } | { ok: false; error: string }> {
+  const user = auth.currentUser;
+  const email = user?.email;
+  if (!user || !email) return { ok: false, error: SESSION_EXPIRED };
+  const ref = reviewRef(industryId);
+  const res = await patchTenantSlice(
+    industryId,
+    (slice, also) => {
+      if (!slice.industry) throw new TenantTxAbort("That unit no longer exists.");
+      const current = registrationStatusOf(slice.industry, reviewFrom(also[0]));
+      if (current !== "REJECTED") throw new TenantTxAbort(`Your registration is ${label(current)} now, not rejected. Reload the page.`);
+      return {
+        next: null,
+        result: null,
+        also: (tx) => tx.set(ref, { status: "SUBMITTED", remark: "", at: serverTimestamp(), byUid: user.uid, byEmail: email }),
+      };
+    },
+    { alsoRead: [ref] },
+  );
+  return res.ok ? { ok: true } : res;
 }

@@ -8,7 +8,16 @@
 
 import type { EtpEntry, Industry } from "@/lib/types";
 import { WATER_METERS, ENERGY_METERS, RO_GRAND_TOTAL_EXCLUDES_PERMEATE_COMMON } from "@/lib/constants";
-import { round2, kgToMt, formatAuthorisedQuantities, customColumnUnit, entryCustomReading, entryCustomTotal } from "@/lib/data/etp-calc";
+import {
+  round2,
+  kgToMt,
+  formatAuthorisation,
+  saltAuthorisation,
+  sludgeAuthorisation,
+  customColumnUnit,
+  entryCustomReading,
+  entryCustomTotal,
+} from "@/lib/data/etp-calc";
 import { monthEntries, ledgerRollup, monthlyWaterTotal, monthlyWaterTotalOf, monthlyCustomTotal, TRADE_EFFLUENT_RECYCLED_CODES, daysInMonth, manifestRows } from "@/lib/data/monthly";
 
 type XLSXModule = typeof import("xlsx-js-style");
@@ -137,12 +146,12 @@ function ledgerSheet(XLSX: XLSXModule, industry: Industry, monthly: EtpEntry[], 
   secRow[7] = "ATFD Salt (MEE Section) / PAN Salt (MEE)";
   rows.push(secRow);
 
-  // Authorised quantities, per day and per year, in MT via the canonical kg (never treats a raw KG
-  // source value as MT). A unit from before the split has its one figure as the per-year quantity.
+  // The sludge and MEE salt authorisations with their periods, in MT via the canonical kg (never
+  // treats a raw KG source value as MT): "15.42 MT / Per Annum".
   const authRow: Cell[] = new Array(totalCols).fill("");
   authRow[0] = "Authorised Quantity";
-  authRow[1] = formatAuthorisedQuantities(industry, "MT");
-  authRow[7] = "Not configured";
+  authRow[1] = formatAuthorisation(sludgeAuthorisation(industry), "MT", "Not configured");
+  authRow[7] = formatAuthorisation(saltAuthorisation(industry), "MT", "Not configured");
   rows.push(authRow);
 
   // Change 5 - the month's disposal total, nested directly under the authorised quantity it is

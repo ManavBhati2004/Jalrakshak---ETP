@@ -11,7 +11,11 @@ import {
   authorisedQuantityWarning,
   authorisationUsage,
   authorisedQuantities,
-  formatAuthorisedQuantities,
+  sludgeAuthorisation,
+  saltAuthorisation,
+  formatAuthorisation,
+  sludgeUsageLimitKg,
+  legacySludgePerDay,
   mtToKg,
   toCanonicalKg,
   parseDailyValue,
@@ -222,17 +226,47 @@ describe("authorised quantities — per day and per year", () => {
     expect(authorisedQuantities(null)).toEqual({ perDay: null, perYear: null });
   });
 
-  it("formats as entered, or in MT for the prescribed sheets", () => {
-    const both = { ...legacy, authorisedPerDayQuantity: 50, authorisedPerDayUnit: "KG" as const, authorisedPerDayKg: 50 };
-    expect(formatAuthorisedQuantities(both)).toBe("50 kg per day · 15.42 MT per year");
-    expect(formatAuthorisedQuantities(both, "MT")).toBe("0.05 MT per day · 15.42 MT per year");
-    expect(formatAuthorisedQuantities(legacy, "MT")).toBe("15.42 MT per year");
-    expect(formatAuthorisedQuantities({})).toBe("Not configured");
+  it("the per-day figure v49 recorded is still shown, as a note", () => {
+    expect(legacySludgePerDay({ ...legacy, authorisedPerDayQuantity: 50, authorisedPerDayUnit: "KG", authorisedPerDayKg: 50 })).toBe("50 KG per day");
+    expect(legacySludgePerDay(legacy)).toBeNull();
+  });
+});
+
+describe("sludge and MEE salt authorisations — quantity, unit and period", () => {
+  const legacy = { authorisedQuantityKg: 15420, authorisedSourceQuantity: 15.42, authorisedSourceUnit: "MT" as const };
+
+  it("a sludge figure from before periods existed is per annum - no data is rewritten", () => {
+    expect(sludgeAuthorisation(legacy)).toEqual({ quantity: 15.42, unit: "MT", kg: 15420, period: "PER_ANNUM" });
+    expect(formatAuthorisation(sludgeAuthorisation(legacy))).toBe("15.42 MT / Per Annum");
   });
 
-  it("the sludge warning is unchanged: it reads the per-year figure, the long-standing single quantity", () => {
-    for (const used of [0, 1000, 12335, 12336, 15420, 20000]) {
-      expect(authorisedQuantityWarning(used, legacy.authorisedQuantityKg)).toBe(authorisedQuantityWarning(used, authorisedQuantities(legacy).perYear?.kg));
+  it("each keeps its own quantity, unit and period", () => {
+    const unit = {
+      authorisedQuantityKg: 1500, authorisedSourceQuantity: 1.5, authorisedSourceUnit: "MT" as const, authorisedPeriod: "PER_ANNUM" as const,
+      saltAuthorisedKg: 500, saltAuthorisedQuantity: 500, saltAuthorisedUnit: "KG" as const, saltAuthorisedPeriod: "PER_DAY" as const,
+    };
+    expect(formatAuthorisation(sludgeAuthorisation(unit))).toBe("1.5 MT / Per Annum");
+    expect(formatAuthorisation(saltAuthorisation(unit))).toBe("500 KG / Per Day");
+    expect(formatAuthorisation(saltAuthorisation(unit), "MT")).toBe("0.5 MT / Per Day");
+    expect(formatAuthorisation(sludgeAuthorisation({ authorisedSourceQuantity: 1500, authorisedSourceUnit: "KG", authorisedQuantityKg: 1500 }))).toBe("1,500 KG / Per Annum");
+  });
+
+  it("none on record reads as Pending, or the caller's word", () => {
+    expect(saltAuthorisation({})).toBeNull();
+    expect(saltAuthorisation(null)).toBeNull();
+    expect(formatAuthorisation(saltAuthorisation({}))).toBe("Pending");
+    expect(formatAuthorisation(null, "MT", "Not configured")).toBe("Not configured");
+    expect(saltAuthorisation({ saltAuthorisedQuantity: 0, saltAuthorisedUnit: "KG", saltAuthorisedKg: 0 })).toBeNull();
+  });
+
+  it("the sludge usage check uses a per-annum figure only, never multiplying a per-day one up", () => {
+    expect(sludgeUsageLimitKg(legacy)).toBe(15420);
+    expect(sludgeUsageLimitKg({ ...legacy, authorisedPeriod: "PER_ANNUM" })).toBe(15420);
+    expect(sludgeUsageLimitKg({ ...legacy, authorisedPeriod: "PER_DAY" })).toBeUndefined();
+    expect(sludgeUsageLimitKg({})).toBeUndefined();
+    // unchanged for every unit on record today: the warning compares against the same kg
+    for (const used of [0, 12335, 12336, 15420, 20000]) {
+      expect(authorisedQuantityWarning(used, sludgeUsageLimitKg(legacy))).toBe(authorisedQuantityWarning(used, legacy.authorisedQuantityKg));
     }
   });
 });

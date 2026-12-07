@@ -175,6 +175,13 @@ export interface EtpDocumentReview {
 /** A unit a quantity is entered in; stored quantities are also kept in canonical kg. */
 export type QuantityUnit = "KG" | "MT";
 
+/** The period an authorised quantity is stated for. */
+export type AuthorisationPeriod = "PER_DAY" | "PER_ANNUM";
+export const AUTHORISATION_PERIOD_LABELS: Record<AuthorisationPeriod, string> = {
+  PER_DAY: "Per Day",
+  PER_ANNUM: "Per Annum",
+};
+
 /**
  * A registration's lifecycle once submitted. A draft lives apart, in `registrationDrafts`; the
  * Monitoring Body's decision lives in `registrationReviews/{industryId}`, where a unit can read it
@@ -249,18 +256,28 @@ export interface Industry {
   hwmValidFrom?: string;
   hwmValidTo?: string;
   /**
-   * The authorised quantity PER YEAR, in canonical kg (MT converted ×1000 at input). Units
-   * registered before the per-day / per-year split had one authorised quantity; it is this figure.
-   * The sludge authorisation warning reads it.
+   * The ETP sludge authorisation: the quantity in canonical kg (MT converted ×1000 at input), the
+   * value as entered (`authorisedSourceQuantity`, in `authorisedSourceUnit`) and its period. A
+   * figure saved before periods existed (Dec 2026) has no `authorisedPeriod`: it was the per-year
+   * quantity, so it is per annum. Read it through `sludgeAuthorisation()`. The sludge usage warning
+   * compares against a per-annum figure only.
    */
   authorisedQuantityKg?: number;
-  /** Per year: the value as entered (audit), in `authorisedSourceUnit`. */
   authorisedSourceQuantity?: number;
   authorisedSourceUnit?: QuantityUnit;
-  /** The authorised quantity PER DAY - optional, and never derived from the per-year figure. */
+  authorisedPeriod?: AuthorisationPeriod;
+  /**
+   * LEGACY (v49, Nov 2026 - Dec 2026): a separate per-day sludge figure. No longer entered or
+   * changed; kept as recorded and shown as a note beside the sludge authorisation.
+   */
   authorisedPerDayQuantity?: number;
   authorisedPerDayUnit?: QuantityUnit;
   authorisedPerDayKg?: number;
+  /** The MEE salt (ATFD / PAN salt) authorisation, stored like the sludge one. Read it through `saltAuthorisation()`. */
+  saltAuthorisedQuantity?: number;
+  saltAuthorisedUnit?: QuantityUnit;
+  saltAuthorisedKg?: number;
+  saltAuthorisedPeriod?: AuthorisationPeriod;
   /** Remarks on the HWM authorisation. */
   hwmRemarks?: string;
   tsdfName?: string;

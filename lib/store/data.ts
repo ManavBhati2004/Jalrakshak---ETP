@@ -1,7 +1,6 @@
 import { create } from "zustand";
 import { persist, createJSONStorage } from "zustand/middleware";
-import { firestoreStorage, remoteApply, retiredUnitIds, syncContext, type IndustrySlice, type StoreData } from "@/lib/data/firestore-storage";
-import { nextIndustryId } from "@/lib/utils";
+import { firestoreStorage, remoteApply, syncContext, type IndustrySlice, type StoreData } from "@/lib/data/firestore-storage";
 import { DEFAULT_CUSTOM_COLUMN_UNIT } from "@/lib/types";
 import type {
   Industry,
@@ -12,7 +11,6 @@ import type {
   AlertSeverity,
   ComplianceRecord,
   MeterPoint,
-  CetpId,
   EtpEntry,
   MeterReading,
   EntryStatus,
@@ -27,7 +25,7 @@ import {
   buildEtpEntries,
   buildEtpApprovals,
 } from "@/lib/data/seed";
-import { ALERT_META, complianceStatus, WATER_METERS, ENERGY_METERS } from "@/lib/constants";
+import { ALERT_META, WATER_METERS, ENERGY_METERS } from "@/lib/constants";
 import { toMeterReading, toLedger, round2, validateEntryDate, localDateString, deriveWaterFigures, type MeterBaseline } from "@/lib/data/etp-calc";
 import { relinkLedgers, withCarriedNote } from "@/lib/data/ledger-amend";
 import { relinkMeters } from "@/lib/data/logbook";
@@ -45,53 +43,6 @@ export interface ReadingInput {
   operatorName: string;
   inspectorName: string;
   remarks: string;
-}
-
-export interface RegisterInput {
-  name: string;
-  ownerName: string;
-  area: string;
-  address?: string;
-  mobile: string;
-  email: string;
-  consentNumber: string;
-  permittedKLD: number;
-  etpCapacity: number;
-  roCapacity: number;
-  meeCapacity: number;
-  cetpId: CetpId | null;
-  maxEffluentGeneration?: number;
-  roStage1?: number;
-  roStage2?: number;
-  roStage3?: number;
-  roStage4?: number;
-  // RSPCB prescribed-return registration (master §3, all optional)
-  misId?: string;
-  tehsil?: string;
-  district?: string;
-  consentOrderNo?: string;
-  consentOrderDate?: string;
-  consentValidFrom?: string;
-  consentValidTo?: string;
-  hwmAuthNo?: string;
-  hwmAuthDate?: string;
-  hwmValidFrom?: string;
-  hwmValidTo?: string;
-  /** Per year (the long-standing single authorised quantity). */
-  authorisedQuantityKg?: number;
-  authorisedSourceQuantity?: number;
-  authorisedSourceUnit?: "KG" | "MT";
-  /** Per day: optional, never derived from the per-year figure. */
-  authorisedPerDayQuantity?: number;
-  authorisedPerDayUnit?: "KG" | "MT";
-  authorisedPerDayKg?: number;
-  hwmRemarks?: string;
-  tsdfName?: string;
-  tsdfAddress?: string;
-  signatoryName?: string;
-  signatoryDesignation?: string;
-  /** When true, stamps `registrationCompletedAt` (the five-section onboarding is complete). */
-  registrationComplete?: boolean;
 }
 
 export interface MeterInput {
@@ -153,7 +104,6 @@ interface DataState {
   reportIssue: (industryId: string, category: string, message: string, opts?: { id?: string }) => string;
   sendDisciplinaryAlert: (industryId: string, message: string, severity: AlertSeverity) => void;
   decideApproval: (id: string, decision: "approved" | "rejected", reviewer: string) => void;
-  registerIndustry: (input: RegisterInput) => Industry;
   setMonthlyProduction: (industryId: string, month: string, meters: number) => void;
   addCustomColumn: (industryId: string, name: string, unit?: string) => AddCustomColumnResult;
   removeCustomColumn: (industryId: string, columnId: string) => void;
@@ -242,8 +192,10 @@ export const useDataStore = create<DataState>()(
         const fired: AlertType[] = [];
         if (isLate) fired.push("late-submission");
         if (difference === 0 && input.meterPoint !== "Energy Meter") fired.push("zero-reading");
-        if (ind && difference > ind.permittedKLD && input.meterPoint !== "Energy Meter") fired.push("capacity-exceeded");
-        else if (ind && difference > ind.permittedKLD * 0.85 && input.meterPoint !== "Energy Meter") fired.push("high-flow");
+        // No permitted capacity on record yet (a factory that registered itself): nothing to exceed.
+        const permitted = ind && ind.permittedKLD > 0 ? ind.permittedKLD : null;
+        if (permitted !== null && difference > permitted && input.meterPoint !== "Energy Meter") fired.push("capacity-exceeded");
+        else if (permitted !== null && difference > permitted * 0.85 && input.meterPoint !== "Energy Meter") fired.push("high-flow");
         if (!input.hasPhoto) fired.push("missing-photo");
 
         const newAlerts: Alert[] = fired.map((type, idx) => ({
@@ -420,8 +372,10 @@ export const useDataStore = create<DataState>()(
         const fired: AlertType[] = [];
         if (isSubmit) {
           if (totalWaterIntake === 0) fired.push("zero-reading");
-          if (ind && totalWaterIntake > ind.permittedKLD) fired.push("capacity-exceeded");
-          else if (ind && totalWaterIntake > ind.permittedKLD * 0.85) fired.push("high-flow");
+          // No permitted capacity on record yet (a factory that registered itself): nothing to exceed.
+          const permitted = ind && ind.permittedKLD > 0 ? ind.permittedKLD : null;
+          if (permitted !== null && totalWaterIntake > permitted) fired.push("capacity-exceeded");
+          else if (permitted !== null && totalWaterIntake > permitted * 0.85) fired.push("high-flow");
         }
 
         const newAlerts: Alert[] = fired.map((type, idx) => ({
@@ -640,81 +594,6 @@ export const useDataStore = create<DataState>()(
         });
       },
 
-      registerIndustry: (input) => {
-        // Derive the next id from the highest IND-### number ever issued (not the array length) so
-        // ids never collide with seed ids, after a merge, or with a deleted unit's retired id.
-        const id = nextIndustryId([...get().industries.map((i) => i.id), ...retiredUnitIds]);
-        const score = 75;
-        const industry: Industry = {
-          id,
-          name: input.name,
-          ownerName: input.ownerName,
-          area: input.area,
-          address: input.address,
-          contactPerson: input.ownerName,
-          mobile: input.mobile,
-          email: input.email,
-          consentNumber: input.consentNumber,
-          permittedKLD: input.permittedKLD,
-          status: "pending",
-          cetpId: input.cetpId,
-          isIndividualETP: input.cetpId === null,
-          complianceScore: score,
-          etpCapacity: input.etpCapacity,
-          roCapacity: input.roCapacity,
-          meeCapacity: input.meeCapacity,
-          maxEffluentGeneration: input.maxEffluentGeneration,
-          roStage1: input.roStage1,
-          roStage2: input.roStage2,
-          roStage3: input.roStage3,
-          roStage4: input.roStage4,
-          // RSPCB prescribed-return registration fields (master §3)
-          misId: input.misId,
-          tehsil: input.tehsil,
-          district: input.district,
-          consentOrderNo: input.consentOrderNo,
-          consentOrderDate: input.consentOrderDate,
-          consentValidFrom: input.consentValidFrom,
-          consentValidTo: input.consentValidTo,
-          hwmAuthNo: input.hwmAuthNo,
-          hwmAuthDate: input.hwmAuthDate,
-          hwmValidFrom: input.hwmValidFrom,
-          hwmValidTo: input.hwmValidTo,
-          authorisedQuantityKg: input.authorisedQuantityKg,
-          authorisedSourceQuantity: input.authorisedSourceQuantity,
-          authorisedSourceUnit: input.authorisedSourceUnit,
-          authorisedPerDayQuantity: input.authorisedPerDayQuantity,
-          authorisedPerDayUnit: input.authorisedPerDayUnit,
-          authorisedPerDayKg: input.authorisedPerDayKg,
-          hwmRemarks: input.hwmRemarks,
-          tsdfName: input.tsdfName,
-          tsdfAddress: input.tsdfAddress,
-          signatoryName: input.signatoryName,
-          signatoryDesignation: input.signatoryDesignation,
-          registrationCompletedAt: input.registrationComplete ? new Date().toISOString() : null,
-          lastReadingAt: null,
-          alertsCount: 0,
-          registeredAt: new Date().toISOString(),
-        };
-        set((s) => ({
-          industries: [industry, ...s.industries],
-          compliance: [
-            {
-              industryId: id,
-              industryName: input.name,
-              cetpId: input.cetpId,
-              score,
-              status: complianceStatus(score),
-              submissionRate: 0,
-              alertCount: 0,
-              trend: ["Jan", "Feb", "Mar", "Apr", "May", "Jun"].map((m) => ({ label: m, value: score })),
-            },
-            ...s.compliance,
-          ],
-        }));
-        return industry;
-      },
-
       // Monthly compliance manual field: cloths production (meters) per unit/month.
       /**
        * Adds an operator-defined column to ONE unit. Definitions live on that unit's Industry
@@ -800,14 +679,24 @@ export const useDataStore = create<DataState>()(
               for (const x of next) if (!used.has(x.id)) out.push(x);
               return out;
             };
+            // A unit the transaction has just CREATED is not in the store yet: it goes first, as a
+            // new registration always has.
+            const known = s.industries.some((i) => i.id === industryId);
+            const hasCompliance = s.compliance.some((c) => c.industryId === industryId);
             return {
-              industries: slice.industry ? s.industries.map((i) => (i.id === industryId ? slice.industry! : i)) : s.industries,
+              industries: slice.industry
+                ? known
+                  ? s.industries.map((i) => (i.id === industryId ? slice.industry! : i))
+                  : [slice.industry, ...s.industries]
+                : s.industries,
               readings: splice(s.readings, slice.readings),
               etpEntries: splice(s.etpEntries, slice.etpEntries),
               approvals: splice(s.approvals, slice.approvals),
               alerts: splice(s.alerts, slice.alerts),
               compliance: slice.compliance
-                ? s.compliance.map((c) => (c.industryId === industryId ? slice.compliance! : c))
+                ? hasCompliance
+                  ? s.compliance.map((c) => (c.industryId === industryId ? slice.compliance! : c))
+                  : [slice.compliance, ...s.compliance]
                 : s.compliance,
             };
           });

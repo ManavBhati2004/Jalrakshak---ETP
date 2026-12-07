@@ -4,7 +4,17 @@
    client Excel; behaviour follows the master prompt (FE/CR/JALRAKSHAK/001 R2).
    ============================================================ */
 
-import { DEFAULT_CUSTOM_COLUMN_UNIT, type EtpEntry, type Industry, type MeterIssue, type MeterReading, type HwLedger, type QuantityUnit } from "@/lib/types";
+import {
+  AUTHORISATION_PERIOD_LABELS,
+  DEFAULT_CUSTOM_COLUMN_UNIT,
+  type AuthorisationPeriod,
+  type EtpEntry,
+  type Industry,
+  type MeterIssue,
+  type MeterReading,
+  type HwLedger,
+  type QuantityUnit,
+} from "@/lib/types";
 import {
   WATER_METERS,
   RO_GRAND_TOTAL_EXCLUDES_PERMEATE_COMMON,
@@ -607,9 +617,9 @@ function authorisedQuantityOf(kg: number | undefined, quantity: number | undefin
 }
 
 /**
- * A unit's authorised quantities. The per-year figure is the long-standing single authorised
- * quantity (`authorisedQuantityKg` and its entered value), so units registered before the split
- * show it as their per-year figure. Neither is ever derived from the other.
+ * A unit's two sludge figures as v49 stored them: the per-year one (the long-standing single
+ * authorised quantity, today's sludge authorisation) and the separate per-day one, which is no
+ * longer entered (`legacySludgePerDay`). Neither is ever derived from the other.
  */
 export function authorisedQuantities(ind: Partial<Industry> | null | undefined): { perDay: AuthorisedQuantity | null; perYear: AuthorisedQuantity | null } {
   if (!ind) return { perDay: null, perYear: null };
@@ -621,16 +631,60 @@ export function authorisedQuantities(ind: Partial<Industry> | null | undefined):
 
 const quantityFormat = new Intl.NumberFormat("en-IN", { maximumFractionDigits: 2 });
 
+/* ---------------- Sludge & MEE salt authorisations (quantity + unit + period) ---------------- */
+
+/** One authorisation: the quantity as entered, its unit and period, and the quantity in canonical kg. */
+export interface Authorisation extends AuthorisedQuantity {
+  period: AuthorisationPeriod;
+}
+
+const periodOf = (p: unknown): AuthorisationPeriod => (p === "PER_DAY" ? "PER_DAY" : "PER_ANNUM");
+
 /**
- * "50 kg per day · 15.42 MT per year", or "Not configured". `as: "entered"` shows each figure in
- * the unit it was entered in; `as: "MT"` converts both to MT, as the prescribed sheets print them.
+ * The unit's ETP sludge authorisation, or null when none is on record. A figure saved before
+ * periods existed has no period: it was the per-year quantity, so it is per annum.
  */
-export function formatAuthorisedQuantities(ind: Partial<Industry> | null | undefined, as: "entered" | "MT" = "entered"): string {
-  const { perDay, perYear } = authorisedQuantities(ind);
-  const show = (q: AuthorisedQuantity) =>
-    as === "MT" ? `${kgToMt(q.kg)} MT` : q.unit === "MT" ? `${quantityFormat.format(q.quantity)} MT` : `${quantityFormat.format(q.quantity)} kg`;
-  const parts = [perDay ? `${show(perDay)} per day` : "", perYear ? `${show(perYear)} per year` : ""].filter(Boolean);
-  return parts.length ? parts.join(" · ") : "Not configured";
+export function sludgeAuthorisation(ind: Partial<Industry> | null | undefined): Authorisation | null {
+  if (!ind) return null;
+  const q = authorisedQuantityOf(ind.authorisedQuantityKg, ind.authorisedSourceQuantity, ind.authorisedSourceUnit);
+  return q ? { ...q, period: periodOf(ind.authorisedPeriod) } : null;
+}
+
+/** The unit's MEE salt authorisation, or null when none is on record. */
+export function saltAuthorisation(ind: Partial<Industry> | null | undefined): Authorisation | null {
+  if (!ind) return null;
+  const q = authorisedQuantityOf(ind.saltAuthorisedKg, ind.saltAuthorisedQuantity, ind.saltAuthorisedUnit);
+  return q ? { ...q, period: periodOf(ind.saltAuthorisedPeriod) } : null;
+}
+
+/** "1,500" / "1.5" - a quantity as the authorisation cards and sheets print it. */
+export function formatQuantity(n: number): string {
+  return quantityFormat.format(n);
+}
+
+/**
+ * "1.5 MT / Per Annum", "500 KG / Per Day", or `none` when there is no authorisation. `as: "MT"`
+ * converts to MT through the canonical kg, as the prescribed sheets print it.
+ */
+export function formatAuthorisation(a: Authorisation | null, as: "entered" | "MT" = "entered", none = "Pending"): string {
+  if (!a) return none;
+  const quantity = as === "MT" ? `${kgToMt(a.kg)} MT` : `${formatQuantity(a.quantity)} ${a.unit}`;
+  return `${quantity} / ${AUTHORISATION_PERIOD_LABELS[a.period]}`;
+}
+
+/**
+ * The authorised kg the sludge usage check measures dispatches against. Only a per-annum
+ * authorisation has one; a per-day figure is never multiplied up into a total.
+ */
+export function sludgeUsageLimitKg(ind: Partial<Industry> | null | undefined): number | undefined {
+  const a = sludgeAuthorisation(ind);
+  return a && a.period === "PER_ANNUM" ? a.kg : undefined;
+}
+
+/** The v49 per-day sludge figure a unit still holds (no longer entered), e.g. "50 KG per day", or null. */
+export function legacySludgePerDay(ind: Partial<Industry> | null | undefined): string | null {
+  const q = authorisedQuantities(ind).perDay;
+  return q ? `${formatQuantity(q.quantity)} ${q.unit} per day` : null;
 }
 
 /* ---------------- Numeric standard (master §4) ---------------- */

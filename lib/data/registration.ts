@@ -9,12 +9,20 @@
 
 import { MAX_PASSWORD_LENGTH, PASSWORD_RULES } from "@/lib/password-rules";
 import { DAILY_MAX_VALUE } from "@/lib/constants";
-import { authorisedQuantities, round2, toCanonicalKg } from "@/lib/data/etp-calc";
+import { round2, saltAuthorisation, sludgeAuthorisation, toCanonicalKg } from "@/lib/data/etp-calc";
 import type { IndustrySlice } from "@/lib/data/firestore-storage";
-import type { Industry, QuantityUnit, RegistrationReview, RegistrationStatus } from "@/lib/types";
+import {
+  ETP_DOCUMENT_TYPES,
+  type AuthorisationPeriod,
+  type EtpDocumentType,
+  type Industry,
+  type QuantityUnit,
+  type RegistrationReview,
+  type RegistrationStatus,
+} from "@/lib/types";
 
 export type RegistrationSection = "unit" | "consent" | "hwm" | "signatory" | "capacity";
-type FieldKind = "text" | "alpha" | "date" | "mobile" | "email" | "password" | "quantity" | "unit" | "longtext" | "capacity" | "ro";
+type FieldKind = "text" | "alpha" | "date" | "mobile" | "email" | "password" | "quantity" | "unit" | "period" | "longtext" | "capacity" | "ro";
 
 interface FieldDef {
   key: string;
@@ -49,10 +57,14 @@ export const REGISTRATION_FIELDS = [
   { key: "hwmAuthDate", label: "Authorization order date", section: "hwm", kind: "date", required: true, max: 10 },
   { key: "hwmValidFrom", label: "Authorization validity — from", section: "hwm", kind: "date", required: true, max: 10 },
   { key: "hwmValidTo", label: "Authorization validity — to", section: "hwm", kind: "date", required: true, max: 10 },
-  { key: "authorisedPerDayQuantity", label: "Authorised quantity per day", section: "hwm", kind: "quantity", required: false, max: 12 },
-  { key: "authorisedPerDayUnit", label: "Unit of the quantity per day", section: "hwm", kind: "unit", required: false, max: 2 },
-  { key: "authorisedPerYearQuantity", label: "Authorised quantity per year", section: "hwm", kind: "quantity", required: true, max: 12 },
-  { key: "authorisedPerYearUnit", label: "Unit of the quantity per year", section: "hwm", kind: "unit", required: false, max: 2 },
+  // The sludge authorisation stays required on the Monitoring Body's form, as the per-year figure
+  // was; MEE salt is optional there (no unit had one before Dec 2026) and counted by completeness.
+  { key: "sludgeQuantity", label: "Sludge authorised quantity", section: "hwm", kind: "quantity", required: true, max: 12 },
+  { key: "sludgeUnit", label: "Sludge quantity unit", section: "hwm", kind: "unit", required: false, max: 2 },
+  { key: "sludgePeriod", label: "Sludge quantity period", section: "hwm", kind: "period", required: false, max: 9 },
+  { key: "saltQuantity", label: "MEE Salt authorised quantity", section: "hwm", kind: "quantity", required: false, max: 12 },
+  { key: "saltUnit", label: "MEE Salt quantity unit", section: "hwm", kind: "unit", required: false, max: 2 },
+  { key: "saltPeriod", label: "MEE Salt quantity period", section: "hwm", kind: "period", required: false, max: 9 },
   { key: "hwmRemarks", label: "Remarks", section: "hwm", kind: "longtext", required: false, max: 1000 },
   { key: "tsdfName", label: "TSDF name", section: "hwm", kind: "text", required: true, max: 200, min: 2 },
   { key: "tsdfAddress", label: "TSDF full address", section: "hwm", kind: "text", required: true, max: 300, min: 4 },
@@ -74,19 +86,39 @@ export type RegistrationMode = "new" | "edit";
 const FIELD = new Map<string, FieldDef>(REGISTRATION_FIELDS.map((f) => [f.key, f]));
 export const fieldOf = (key: RegistrationKey): FieldDef => FIELD.get(key)!;
 
-const UNIT_KEYS: readonly RegistrationKey[] = ["authorisedPerDayUnit", "authorisedPerYearUnit"];
+/** The dropdowns: they always hold a value, so on their own they are not "filled in". */
+const UNIT_KEYS: readonly RegistrationKey[] = ["sludgeUnit", "saltUnit"];
+const PERIOD_KEYS: readonly RegistrationKey[] = ["sludgePeriod", "saltPeriod"];
+const CHOICE_KEYS: readonly RegistrationKey[] = [...UNIT_KEYS, ...PERIOD_KEYS];
+/** The authorisation fields: completeness reports them as the two authorisations, not as details. */
+const AUTHORISATION_KEYS: readonly RegistrationKey[] = ["sludgeQuantity", "sludgeUnit", "sludgePeriod", "saltQuantity", "saltUnit", "saltPeriod"];
 /** A login is created once, at registration; an edit never touches it. */
 const LOGIN_KEYS: readonly RegistrationKey[] = ["email", "password"];
 
 /** What a draft may hold: every form field except the login password. The rules enforce the same list. */
 export const REGISTRATION_DRAFT_KEYS: readonly RegistrationKey[] = REGISTRATION_FIELDS.map((f) => f.key).filter((k) => k !== "password");
 
+/**
+ * The sludge fields drafts held before Dec 2026, with their length limits. Converted when a draft
+ * loads (see normalizeRegistrationValues); the rules still accept them, so a page opened before the
+ * update can save its draft.
+ */
+export const LEGACY_DRAFT_KEYS: Readonly<Record<string, number>> = {
+  authorisedPerDayQuantity: 12,
+  authorisedPerDayUnit: 2,
+  authorisedPerYearQuantity: 12,
+  authorisedPerYearUnit: 2,
+};
+
 export function emptyRegistrationValues(): RegistrationValues {
   const v = Object.fromEntries(REGISTRATION_FIELDS.map((f) => [f.key, ""])) as RegistrationValues;
-  v.authorisedPerDayUnit = "MT";
-  v.authorisedPerYearUnit = "MT";
+  for (const k of UNIT_KEYS) v[k] = "MT";
+  for (const k of PERIOD_KEYS) v[k] = "PER_ANNUM";
   return v;
 }
+
+const isUnit = (v: unknown): v is QuantityUnit => v === "MT" || v === "KG";
+const isPeriod = (v: unknown): v is AuthorisationPeriod => v === "PER_DAY" || v === "PER_ANNUM";
 
 /** Every key present, as a string within its length limit: what the form can safely be loaded with. */
 export function normalizeRegistrationValues(input: Readonly<Record<string, unknown>> | null | undefined): RegistrationValues {
@@ -96,7 +128,20 @@ export function normalizeRegistrationValues(input: Readonly<Record<string, unkno
     if (typeof raw === "string") out[f.key] = raw.slice(0, f.max);
     else if (typeof raw === "number" && Number.isFinite(raw)) out[f.key] = String(raw).slice(0, f.max);
   }
-  for (const k of UNIT_KEYS) if (out[k] !== "MT" && out[k] !== "KG") out[k] = "MT";
+  // A draft saved before Dec 2026 holds the per-year / per-day pair instead. Its per-year figure is
+  // the sludge authorisation per annum; a per-day figure with no per-year one becomes per day.
+  if (input && !("sludgeQuantity" in input)) {
+    const legacy = (k: string) => (typeof input[k] === "string" || typeof input[k] === "number" ? String(input[k]).trim().slice(0, 12) : "");
+    const perYear = legacy("authorisedPerYearQuantity");
+    const perDay = legacy("authorisedPerDayQuantity");
+    if (perYear || perDay) {
+      out.sludgeQuantity = perYear || perDay;
+      out.sludgeUnit = String(input[perYear ? "authorisedPerYearUnit" : "authorisedPerDayUnit"] ?? "");
+      out.sludgePeriod = perYear ? "PER_ANNUM" : "PER_DAY";
+    }
+  }
+  for (const k of UNIT_KEYS) if (!isUnit(out[k])) out[k] = "MT";
+  for (const k of PERIOD_KEYS) if (!isPeriod(out[k])) out[k] = "PER_ANNUM";
   return out;
 }
 
@@ -201,7 +246,10 @@ export function validateRegistration(
         break;
       }
       case "unit":
-        if (v !== "MT" && v !== "KG") bad(f, "Choose MT or kg");
+        if (!isUnit(v)) bad(f, "Choose KG or MT");
+        break;
+      case "period":
+        if (!isPeriod(v)) bad(f, "Choose Per Day or Per Annum");
         break;
       case "longtext":
         break;
@@ -232,22 +280,23 @@ export type RegistrationPatch = Pick<
   | "name" | "ownerName" | "area" | "address" | "mobile" | "consentNumber" | "permittedKLD" | "etpCapacity" | "roCapacity" | "meeCapacity"
   | "maxEffluentGeneration" | "roStage1" | "roStage2" | "roStage3" | "roStage4" | "misId" | "tehsil" | "district"
   | "consentOrderNo" | "consentOrderDate" | "consentValidFrom" | "consentValidTo" | "hwmAuthNo" | "hwmAuthDate" | "hwmValidFrom" | "hwmValidTo"
-  | "authorisedQuantityKg" | "authorisedSourceQuantity" | "authorisedSourceUnit" | "authorisedPerDayQuantity" | "authorisedPerDayUnit" | "authorisedPerDayKg"
+  | "authorisedQuantityKg" | "authorisedSourceQuantity" | "authorisedSourceUnit" | "authorisedPeriod"
+  | "saltAuthorisedQuantity" | "saltAuthorisedUnit" | "saltAuthorisedKg" | "saltAuthorisedPeriod"
   | "hwmRemarks" | "tsdfName" | "tsdfAddress" | "signatoryName" | "signatoryDesignation"
 >;
 
 /**
- * Build the unit's fields from a complete registration. The per-year quantity goes to the
- * long-standing authorised-quantity fields (so the sludge warning reads it unchanged); the per-day
- * one to its own fields. Neither is derived from the other.
+ * Build the unit's fields from a registration's values. The sludge authorisation goes to the
+ * long-standing authorised-quantity fields (the sludge warning reads them), with its period; the
+ * MEE salt one to its own. A blank authorisation is left out. The v49 per-day sludge figure is not
+ * part of the form any more, so it is never written here: a unit that has one keeps it.
  */
 export function registrationPatchFromValues(values: RegistrationValues): RegistrationPatch {
   const t = (k: RegistrationKey) => (values[k] ?? "").trim();
   const unitOf = (k: RegistrationKey): QuantityUnit => (values[k] === "KG" ? "KG" : "MT");
-  const perYear = numberOf(values.authorisedPerYearQuantity);
-  const perDay = numberOf(values.authorisedPerDayQuantity);
-  const yearUnit = unitOf("authorisedPerYearUnit");
-  const dayUnit = unitOf("authorisedPerDayUnit");
+  const periodOf = (k: RegistrationKey): AuthorisationPeriod => (values[k] === "PER_DAY" ? "PER_DAY" : "PER_ANNUM");
+  const sludge = numberOf(values.sludgeQuantity);
+  const salt = numberOf(values.saltQuantity);
   const maxEffluent = numberOf(values.maxEffluentGeneration) ?? 0;
   const ro1 = numberOf(values.roStage1) ?? 0;
   return {
@@ -258,7 +307,8 @@ export function registrationPatchFromValues(values: RegistrationValues): Registr
     mobile: t("mobile"),
     tehsil: t("tehsil"),
     district: t("district"),
-    misId: t("misId"),
+    // Absent rather than "": readers fall back to the unit id (the Excel file name, for one).
+    misId: t("misId") || undefined,
     consentNumber: t("consentOrderNo"),
     consentOrderNo: t("consentOrderNo"),
     consentOrderDate: t("consentOrderDate"),
@@ -268,12 +318,14 @@ export function registrationPatchFromValues(values: RegistrationValues): Registr
     hwmAuthDate: t("hwmAuthDate"),
     hwmValidFrom: t("hwmValidFrom"),
     hwmValidTo: t("hwmValidTo"),
-    authorisedSourceQuantity: perYear ?? undefined,
-    authorisedSourceUnit: perYear != null ? yearUnit : undefined,
-    authorisedQuantityKg: perYear != null ? toCanonicalKg(perYear, yearUnit) : undefined,
-    authorisedPerDayQuantity: perDay ?? undefined,
-    authorisedPerDayUnit: perDay != null ? dayUnit : undefined,
-    authorisedPerDayKg: perDay != null ? toCanonicalKg(perDay, dayUnit) : undefined,
+    authorisedSourceQuantity: sludge ?? undefined,
+    authorisedSourceUnit: sludge != null ? unitOf("sludgeUnit") : undefined,
+    authorisedQuantityKg: sludge != null ? toCanonicalKg(sludge, unitOf("sludgeUnit")) : undefined,
+    authorisedPeriod: sludge != null ? periodOf("sludgePeriod") : undefined,
+    saltAuthorisedQuantity: salt ?? undefined,
+    saltAuthorisedUnit: salt != null ? unitOf("saltUnit") : undefined,
+    saltAuthorisedKg: salt != null ? toCanonicalKg(salt, unitOf("saltUnit")) : undefined,
+    saltAuthorisedPeriod: salt != null ? periodOf("saltPeriod") : undefined,
     hwmRemarks: t("hwmRemarks") || undefined,
     tsdfName: t("tsdfName"),
     tsdfAddress: t("tsdfAddress"),
@@ -291,10 +343,16 @@ export function registrationPatchFromValues(values: RegistrationValues): Registr
   };
 }
 
-/** A registered unit as form values, for editing it. A unit from before the split shows its one quantity as per-year. */
+/**
+ * A registered unit as form values, for editing it. A sludge figure from before periods existed
+ * shows as per annum. A capacity of 0 - a factory that signed up and has not entered it yet - shows
+ * blank, as "required", not as an invalid "0".
+ */
 export function industryToRegistrationValues(ind: Industry): RegistrationValues {
   const s = (v: unknown) => (v == null ? "" : String(v));
-  const q = authorisedQuantities(ind);
+  const capacity = (v: number | undefined) => (v == null || Number(v) === 0 ? "" : String(v));
+  const sludge = sludgeAuthorisation(ind);
+  const salt = saltAuthorisation(ind);
   return normalizeRegistrationValues({
     name: s(ind.name),
     ownerName: s(ind.ownerName),
@@ -315,18 +373,20 @@ export function industryToRegistrationValues(ind: Industry): RegistrationValues 
     hwmAuthDate: s(ind.hwmAuthDate),
     hwmValidFrom: s(ind.hwmValidFrom),
     hwmValidTo: s(ind.hwmValidTo),
-    authorisedPerDayQuantity: q.perDay ? String(q.perDay.quantity) : "",
-    authorisedPerDayUnit: q.perDay?.unit ?? "MT",
-    authorisedPerYearQuantity: q.perYear ? String(q.perYear.quantity) : "",
-    authorisedPerYearUnit: q.perYear?.unit ?? "MT",
+    sludgeQuantity: sludge ? String(sludge.quantity) : "",
+    sludgeUnit: sludge?.unit ?? "MT",
+    sludgePeriod: sludge?.period ?? "PER_ANNUM",
+    saltQuantity: salt ? String(salt.quantity) : "",
+    saltUnit: salt?.unit ?? "MT",
+    saltPeriod: salt?.period ?? "PER_ANNUM",
     hwmRemarks: s(ind.hwmRemarks),
     tsdfName: s(ind.tsdfName),
     tsdfAddress: s(ind.tsdfAddress),
     signatoryName: s(ind.signatoryName),
     signatoryDesignation: s(ind.signatoryDesignation),
-    etpCapacity: s(ind.etpCapacity),
-    maxEffluentGeneration: s(ind.maxEffluentGeneration ?? ind.permittedKLD),
-    meeCapacity: s(ind.meeCapacity),
+    etpCapacity: capacity(ind.etpCapacity),
+    maxEffluentGeneration: capacity(ind.maxEffluentGeneration ?? ind.permittedKLD),
+    meeCapacity: capacity(ind.meeCapacity),
     roStage1: s(ind.roStage1 ?? ind.roCapacity),
     roStage2: s(ind.roStage2),
     roStage3: s(ind.roStage3),
@@ -336,7 +396,11 @@ export function industryToRegistrationValues(ind: Industry): RegistrationValues 
 
 /* ---------------- Editing a registered unit ---------------- */
 
-/** Which unit fields each form field sets (a quantity and its unit set the same three). */
+/** An authorisation's quantity, unit and period are saved together, so they never disagree. */
+const SLUDGE_STORED: readonly (keyof Industry)[] = ["authorisedSourceQuantity", "authorisedSourceUnit", "authorisedQuantityKg", "authorisedPeriod"];
+const SALT_STORED: readonly (keyof Industry)[] = ["saltAuthorisedQuantity", "saltAuthorisedUnit", "saltAuthorisedKg", "saltAuthorisedPeriod"];
+
+/** Which unit fields each form field sets (an authorisation's three fields set the same four). */
 const STORED_FIELDS: Record<RegistrationKey, readonly (keyof Industry)[]> = {
   name: ["name"],
   ownerName: ["ownerName"],
@@ -356,10 +420,12 @@ const STORED_FIELDS: Record<RegistrationKey, readonly (keyof Industry)[]> = {
   hwmAuthDate: ["hwmAuthDate"],
   hwmValidFrom: ["hwmValidFrom"],
   hwmValidTo: ["hwmValidTo"],
-  authorisedPerDayQuantity: ["authorisedPerDayQuantity", "authorisedPerDayUnit", "authorisedPerDayKg"],
-  authorisedPerDayUnit: ["authorisedPerDayQuantity", "authorisedPerDayUnit", "authorisedPerDayKg"],
-  authorisedPerYearQuantity: ["authorisedSourceQuantity", "authorisedSourceUnit", "authorisedQuantityKg"],
-  authorisedPerYearUnit: ["authorisedSourceQuantity", "authorisedSourceUnit", "authorisedQuantityKg"],
+  sludgeQuantity: SLUDGE_STORED,
+  sludgeUnit: SLUDGE_STORED,
+  sludgePeriod: SLUDGE_STORED,
+  saltQuantity: SALT_STORED,
+  saltUnit: SALT_STORED,
+  saltPeriod: SALT_STORED,
   hwmRemarks: ["hwmRemarks"],
   tsdfName: ["tsdfName"],
   tsdfAddress: ["tsdfAddress"],
@@ -428,9 +494,9 @@ export function draftDataFrom(values: RegistrationValues): Record<string, string
   return out;
 }
 
-/** Whether anything worth saving has been typed. The unit dropdowns always hold a value, so they don't count. */
+/** Whether anything worth saving has been typed. The dropdowns always hold a value, so they don't count. */
 export function hasDraftContent(values: RegistrationValues): boolean {
-  return REGISTRATION_DRAFT_KEYS.some((k) => !UNIT_KEYS.includes(k) && (values[k] ?? "").trim() !== "");
+  return REGISTRATION_DRAFT_KEYS.some((k) => !CHOICE_KEYS.includes(k) && (values[k] ?? "").trim() !== "");
 }
 
 /** The name a draft is listed under. */
@@ -440,7 +506,7 @@ export function draftTitle(values: Pick<RegistrationValues, "name">): string {
 
 /** How many of the form's fields a draft has filled, for the drafts list. */
 export function draftProgress(data: Readonly<Record<string, string>>): { filled: number; total: number } {
-  const counted = REGISTRATION_DRAFT_KEYS.filter((k) => !UNIT_KEYS.includes(k));
+  const counted = REGISTRATION_DRAFT_KEYS.filter((k) => !CHOICE_KEYS.includes(k));
   return { filled: counted.filter((k) => (data[k] ?? "").trim() !== "").length, total: counted.length };
 }
 
@@ -467,6 +533,87 @@ export function approveInSlice(slice: IndustrySlice): IndustrySlice | null {
   return { ...slice, industry: { ...slice.industry, status: "active" } };
 }
 
+/* ---------------- Completeness ---------------- */
+
+/** The documents a complete registration has on file. A Recent Notice is optional. */
+export const REQUIRED_DOCUMENTS: readonly EtpDocumentType[] = ["CTE", "CTO", "AUTHORIZATION"];
+
+export type CompletenessGroup = "details" | "authorisations" | "documents";
+
+/** One thing a registration still lacks, for the checklists. */
+export interface MissingItem {
+  group: CompletenessGroup;
+  /** A form key (details), "sludge" / "salt" (authorisations) or a document type (documents). */
+  key: string;
+  label: string;
+  message: string;
+  /** Details: the form section the field is in. */
+  section?: RegistrationSection;
+}
+
+export interface RegistrationCompleteness {
+  complete: boolean;
+  missing: MissingItem[];
+}
+
+const documentLabel = (d: EtpDocumentType) => ETP_DOCUMENT_TYPES.find((t) => t.code === d)?.label ?? d;
+
+/**
+ * Whether a unit's registration is complete: every detail the registration form requires, filled
+ * in and valid; both the sludge and the MEE salt authorisation; and the CTE, CTO and Authorization
+ * PDFs on file. `docsOnFile` holds the documents with a complete upload. `misIdTaken` (the
+ * Monitoring Body, who can see every unit) flags an MIS ID another unit holds.
+ *
+ * Informational only: it never blocks the logbook, saving, or a decision on the registration.
+ */
+export function registrationCompleteness(
+  ind: Industry,
+  docsOnFile: Iterable<EtpDocumentType>,
+  opts: { misIdTaken?: (misId: string) => boolean } = {},
+): RegistrationCompleteness {
+  const check = validateRegistration(industryToRegistrationValues(ind), { mode: "edit", misIdTaken: opts.misIdTaken });
+  const missing: MissingItem[] = [];
+  for (const issue of [...check.missing, ...check.invalid]) {
+    if (AUTHORISATION_KEYS.includes(issue.key)) continue; // reported below, as the authorisation
+    missing.push({ group: "details", key: issue.key, label: issue.label, message: issue.message, section: fieldOf(issue.key).section });
+  }
+  if (!sludgeAuthorisation(ind)) {
+    missing.push({ group: "authorisations", key: "sludge", label: "Sludge Authorization", message: "Sludge authorization quantity is pending" });
+  }
+  if (!saltAuthorisation(ind)) {
+    missing.push({ group: "authorisations", key: "salt", label: "MEE Salt Authorization", message: "MEE Salt authorization quantity is pending" });
+  }
+  const docs = new Set(docsOnFile);
+  for (const d of REQUIRED_DOCUMENTS) {
+    if (!docs.has(d)) missing.push({ group: "documents", key: d, label: documentLabel(d), message: `${documentLabel(d)}: PDF not uploaded` });
+  }
+  return { complete: missing.length === 0, missing };
+}
+
+/**
+ * What the factory and the Monitoring Body are shown: a submitted registration that still lacks
+ * something reads as Incomplete. A decision is shown as it is, complete or not.
+ */
+export type RegistrationProgress = "INCOMPLETE" | RegistrationStatus;
+export const REGISTRATION_PROGRESS_LABELS: Record<RegistrationProgress, string> = {
+  INCOMPLETE: "Incomplete",
+  SUBMITTED: "Submitted",
+  APPROVED: "Approved",
+  REJECTED: "Rejected",
+};
+export function registrationProgress(status: RegistrationStatus, complete: boolean): RegistrationProgress {
+  return status === "SUBMITTED" && !complete ? "INCOMPLETE" : status;
+}
+
+/** The form sections, as the checklists name them. */
+export const REGISTRATION_SECTION_LABELS: Record<RegistrationSection, string> = {
+  unit: "Unit details",
+  consent: "Consent details",
+  hwm: "Hazardous waste details",
+  signatory: "Authorised signatory",
+  capacity: "Plant capacity",
+};
+
 /* ---------------- CSV ---------------- */
 
 /** The industry CSV columns - fixed, so a unit lacking a field never drops that column for every unit. */
@@ -475,8 +622,9 @@ export const INDUSTRY_CSV_COLUMNS = [
   "cetpId", "isIndividualETP", "complianceScore", "etpCapacity", "roCapacity", "meeCapacity", "maxEffluentGeneration",
   "roStage1", "roStage2", "roStage3", "roStage4", "misId", "tehsil", "district", "consentOrderNo", "consentOrderDate",
   "consentValidFrom", "consentValidTo", "hwmAuthNo", "hwmAuthDate", "hwmValidFrom", "hwmValidTo",
-  "authorisedQuantityKg", "authorisedSourceQuantity", "authorisedSourceUnit",
-  "authorisedPerDayQuantity", "authorisedPerDayUnit", "authorisedPerDayKg", "hwmRemarks",
+  "authorisedQuantityKg", "authorisedSourceQuantity", "authorisedSourceUnit", "authorisedPeriod",
+  "authorisedPerDayQuantity", "authorisedPerDayUnit", "authorisedPerDayKg",
+  "saltAuthorisedQuantity", "saltAuthorisedUnit", "saltAuthorisedKg", "saltAuthorisedPeriod", "hwmRemarks",
   "tsdfName", "tsdfAddress", "signatoryName", "signatoryDesignation", "registrationCompletedAt", "customColumns",
   "lastReadingAt", "alertsCount", "registeredAt",
 ] as const satisfies readonly (keyof Industry)[];

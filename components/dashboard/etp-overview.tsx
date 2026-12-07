@@ -13,6 +13,9 @@ import { Icon } from "@/components/shared/icon";
 import { Button } from "@/components/ui/button";
 import { useAuthStore } from "@/lib/store/auth";
 import { DocumentsPanel } from "@/components/dashboard/documents-panel";
+import { AuthorizationDetails } from "@/components/dashboard/authorization-details";
+import { OwnRegistrationBanner } from "@/components/dashboard/registration-status";
+import { useOwnRegistration } from "@/lib/hooks/use-registration-progress";
 import { useDataStore, dailyIntake } from "@/lib/store/data";
 import { buildEtpStageFlow } from "@/lib/data/etp-flow";
 import { monthEntries, ledgerRollup, monthlyWaterTotal } from "@/lib/data/monthly";
@@ -47,6 +50,8 @@ export function EtpOverview() {
   const compliance = useDataStore((s) => s.compliance);
 
   const industry = industries.find((i) => i.id === industryId);
+  // The registration's decision and documents, for the banner (live; never blocks anything here).
+  const ownRegistration = useOwnRegistration(industry ? industry.id : null);
 
   // Only SUBMITTED (non-draft, non-rejected) entries drive the dashboard — a partial/invalid
   // draft must never appear as the "latest" reading or in the intake/balance figures.
@@ -211,7 +216,7 @@ export function EtpOverview() {
       <PageHeader
         eyebrow="ETP Industry · Daily water balance"
         title={industry.name}
-        description={`${industry.area} · Consent ${industry.consentNumber}`}
+        description={[industry.area, industry.consentNumber ? `Consent ${industry.consentNumber}` : ""].filter(Boolean).join(" · ") || `Unit ${industry.id}`}
         actions={
           <Button asChild className="h-10 gap-2 rounded-xl">
             <Link href="/dashboard/etp-entry">
@@ -220,6 +225,8 @@ export function EtpOverview() {
           </Button>
         }
       />
+
+      <OwnRegistrationBanner unit={industry} review={ownRegistration.review} docs={ownRegistration.docs} />
 
       {/* unit header + quick stats */}
       <div className="grid gap-4 lg:grid-cols-[1.3fr_1fr]">
@@ -259,6 +266,9 @@ export function EtpOverview() {
           </span>
         </Link>
       </div>
+
+      {/* the unit's Sludge and MEE Salt authorizations, Pending until submitted */}
+      <AuthorizationDetails industry={industry} editHref="/dashboard/registration#reg-hwm" />
 
       {/* total water intake + today-vs-yesterday + balance */}
       <div className="grid gap-4 lg:grid-cols-[1fr_1fr_2fr]">

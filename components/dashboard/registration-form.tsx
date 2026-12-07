@@ -25,9 +25,8 @@ import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { UnsavedChangesDialog } from "@/components/dashboard/unsaved-changes-dialog";
 import { useDataStore } from "@/lib/store/data";
-import { registerUnitWithLogin } from "@/lib/store/accounts";
-import { writeOwnedIndustry } from "@/lib/data/firestore-storage";
-import { toCanonicalKg } from "@/lib/data/etp-calc";
+import { registerUnitWithLogin, UnitNotCreated } from "@/lib/store/accounts";
+import { legacySludgePerDay, toCanonicalKg } from "@/lib/data/etp-calc";
 import { PASSWORD_RULES } from "@/lib/password-rules";
 import { alphaOnly, capFirst, decimalFilter, digitsOnly } from "@/lib/input-filters";
 import {
@@ -45,10 +44,11 @@ import {
   type RegistrationValues,
 } from "@/lib/data/registration";
 import {
+  createRegisteredUnit,
   deleteRegistrationDraft,
   loadRegistrationDraft,
-  markRegistrationSubmitted,
   registrationDraftExists,
+  saveOwnRegistration,
   saveRegistrationDraft,
   saveRegistrationEdit,
 } from "@/lib/data/registration-ops";
@@ -63,9 +63,16 @@ import { cn, formatDate, formatNumber } from "@/lib/utils";
  * - `draft`: continue a saved draft (any officer's). Drafts never hold the login password.
  * - `edit`: change a registered unit's details. Only changed fields are saved, and the login is
  *   never touched. A rejected registration is resubmitted from here.
+ * - `self`: a factory completes or changes its OWN registration (My Registration). Whatever is
+ *   filled in is saved, as long as it is valid - nothing is mandatory to save; the page's checklist
+ *   shows what is still missing. Never the login, never the decision.
  * Mandatory checks apply only to the final submission; a draft is saved as it is.
  */
-export type RegistrationFormMode = { kind: "new" } | { kind: "draft"; draftId: string } | { kind: "edit"; industryId: string };
+export type RegistrationFormMode =
+  | { kind: "new" }
+  | { kind: "draft"; draftId: string }
+  | { kind: "edit"; industryId: string }
+  | { kind: "self"; industryId: string };
 
 type LoadPhase = "loading" | "ready" | "missing" | "error";
 
@@ -86,9 +93,10 @@ export function RegistrationForm({
   editReview?: RegistrationReview | null;
 }) {
   const router = useRouter();
-  const registerIndustry = useDataStore((s) => s.registerIndustry);
   const industries = useDataStore((s) => s.industries);
-  const editingId = mode.kind === "edit" ? mode.industryId : null;
+  // `self` edits the factory's own unit with the same machinery as the officer's edit.
+  const editingId = mode.kind === "edit" || mode.kind === "self" ? mode.industryId : null;
+  const isSelf = mode.kind === "self";
   const unit = editingId ? industries.find((i) => i.id === editingId) : undefined;
 
   const { register, reset, getValues, watch, setFocus, formState } = useForm<RegistrationValues>({ defaultValues: initial ?? emptyRegistrationValues() });
@@ -139,16 +147,18 @@ export function RegistrationForm({
     };
   }, [draftId, reset]);
 
-  const recoveryKey = editingId ? `edit-${editingId}` : draftInfo ? `draft-${draftInfo.id}` : draftId ? `draft-${draftId}` : "new";
+  const recoveryKey = editingId ? `${isSelf ? "self" : "edit"}-${editingId}` : draftInfo ? `draft-${draftInfo.id}` : draftId ? `draft-${draftId}` : "new";
 
   // ---- checks ----
   const misIdTaken = useCallback(
     (misId: string) => industries.some((i) => i.id !== editingId && (i.misId ?? "").trim() === misId.trim()),
     [industries, editingId],
   );
-  const check = validateRegistration(values, { mode: editingId ? "edit" : "new", misIdTaken });
+  // A factory sees only its own unit, so it cannot check MIS IDs; the Monitoring Body sees duplicates.
+  const misCheck = isSelf ? undefined : misIdTaken;
+  const check = validateRegistration(values, { mode: editingId ? "edit" : "new", misIdTaken: misCheck });
   const changed = snapshot ? changedRegistrationKeys(snapshot, values) : [];
-  const resubmit = !!editingId && editStatus === "REJECTED";
+  const resubmit = mode.kind === "edit" && editStatus === "REJECTED";
   const elsewhere = useMemo(() => {
     if (!snapshot || !unit) return [];
     return changedRegistrationKeys(snapshot, industryToRegistrationValues(unit)).map((k) => fieldOf(k).label);
@@ -182,7 +192,7 @@ export function RegistrationForm({
     // Restored as unsaved changes on top of what was loaded, so leaving still asks.
     reset({ ...recovery.values, password: getValues().password }, { keepDefaultValues: true });
     setRecoveryHandled(true);
-    toast.success("Unsaved changes restored", { description: "Save them as a draft or submit when ready." });
+    toast.success("Unsaved changes restored", { description: isSelf ? "Save them when ready." : "Save them as a draft or submit when ready." });
   };
   const discardRecovery = () => {
     clearRecovery(recoveryKey);
@@ -222,8 +232,9 @@ export function RegistrationForm({
   };
 
   const blocked = (): boolean => {
-    const c = validateRegistration(getValues(), { mode: editingId ? "edit" : "new", misIdTaken });
-    if (c.complete && confirmed) return false;
+    const c = validateRegistration(getValues(), { mode: editingId ? "edit" : "new", misIdTaken: misCheck });
+    // A factory saves whatever it has filled in, if valid; the officer's form saves complete registrations.
+    if (isSelf ? c.invalid.length === 0 : c.complete && confirmed) return false;
     setShowRequired(true);
     return true;
   };
@@ -245,11 +256,12 @@ export function RegistrationForm({
       email: v.email.trim(),
       password: v.password,
       createIndustry: async (ownerUid) => {
-        const created = registerIndustry({ ...patch, email: v.email.trim(), cetpId: null, registrationComplete: true });
-        // Stamp ownerUid so the operator owns the doc. AWAITED: the rules only let the new profile
-        // link to an industry whose ownerUid is that user, so the link must not race this write.
-        await writeOwnedIndustry(useDataStore.getState(), created.id, ownerUid);
-        return created;
+        // Owned by the new login, under the next FREE id (never over a unit a factory registered a
+        // moment ago), with its Submitted record. AWAITED: the rules only let the new profile link to
+        // an industry whose ownerUid is that user, so the link must not race this write.
+        const created = await createRegisteredUnit({ ...patch, email: v.email.trim(), registrationComplete: true }, ownerUid);
+        if (!created.ok) throw new UnitNotCreated(created.error);
+        return { id: created.id, name: created.name };
       },
     });
     if (!res.ok) {
@@ -257,8 +269,6 @@ export function RegistrationForm({
       toast.error("Registration failed", { description: res.error });
       return;
     }
-    // Best effort: without the record the unit still shows as Submitted.
-    await markRegistrationSubmitted(res.created.id);
     let note = "";
     if (held) {
       draftRef.current = null;
@@ -280,7 +290,9 @@ export function RegistrationForm({
     const v = getValues();
     const keys = changedRegistrationKeys(snapshot, v);
     setBusy("submit");
-    const res = await saveRegistrationEdit(editingId, { values: v, snapshot, changed: keys, resubmit });
+    const res = isSelf
+      ? await saveOwnRegistration(editingId, { values: v, snapshot, changed: keys })
+      : await saveRegistrationEdit(editingId, { values: v, snapshot, changed: keys, resubmit });
     setBusy(null);
     if (!res.ok) {
       toast.error(resubmit ? "Registration not resubmitted" : "Changes not saved", { description: res.error });
@@ -289,10 +301,10 @@ export function RegistrationForm({
     clearRecovery(recoveryKey);
     setSnapshot(v);
     reset(v);
-    toast.success(resubmit ? "Registration resubmitted" : "Changes saved", {
+    toast.success(resubmit ? "Registration resubmitted" : isSelf ? "Details saved" : "Changes saved", {
       description: resubmit ? "It is back with the Monitoring Body for approval." : `${keys.length} field${keys.length === 1 ? "" : "s"} updated.`,
     });
-    router.push(`/dashboard/industries?focus=${editingId}`);
+    if (!isSelf) router.push(`/dashboard/industries?focus=${editingId}`);
   };
 
   // ---- inputs ----
@@ -362,23 +374,27 @@ export function RegistrationForm({
     );
   }
 
-  const perDay = parseRegistrationNumber(values.authorisedPerDayQuantity);
-  const perYear = parseRegistrationNumber(values.authorisedPerYearQuantity);
-  const kgLine = (q: ReturnType<typeof parseRegistrationNumber>, unitKey: "authorisedPerDayUnit" | "authorisedPerYearUnit", period: string) => {
+  /** "1.5 MT / Per Annum · stored as 1,500 kg (MT × 1000)" for an authorisation being typed. */
+  const authLine = (kind: "sludge" | "salt") => {
+    const q = parseRegistrationNumber(values[`${kind}Quantity`]);
     if (!q.ok || q.value == null) return null;
-    const u = values[unitKey] === "KG" ? "KG" : "MT";
-    return `${formatNumber(q.value)} ${u === "MT" ? "MT" : "kg"} per ${period} · stored as ${formatNumber(toCanonicalKg(q.value, u))} kg${u === "MT" ? " (MT × 1000)" : ""}`;
+    const u = values[`${kind}Unit`] === "KG" ? "KG" : "MT";
+    const period = values[`${kind}Period`] === "PER_DAY" ? "Per Day" : "Per Annum";
+    return `${formatNumber(q.value)} ${u} / ${period}${u === "MT" ? ` · stored as ${formatNumber(toCanonicalKg(q.value, u))} kg (MT × 1000)` : ""}`;
   };
+  const legacyPerDay = unit ? legacySludgePerDay(unit) : null;
   const pw = values.password ?? "";
   const issues = [...check.missing, ...check.invalid];
-  const submitLabel = editingId ? (resubmit ? "Resubmit Registration" : "Save Changes") : "Submit Registration";
+  const submitLabel = isSelf ? "Save Details" : editingId ? (resubmit ? "Resubmit Registration" : "Save Changes") : "Submit Registration";
   const nothingToSave = !!editingId && !resubmit && changed.length === 0;
-  const canSubmit = check.complete && confirmed && !busy && !unitDeleted && !nothingToSave && (!editingId || editStatus != null);
+  const canSubmit = isSelf
+    ? check.invalid.length === 0 && !busy && !unitDeleted && !nothingToSave
+    : check.complete && confirmed && !busy && !unitDeleted && !nothingToSave && (!editingId || editStatus != null);
 
   return (
     <form onSubmit={(e) => e.preventDefault()} className="space-y-5" noValidate>
       {editingId ? (
-        <EditContext status={editStatus} review={editReview} email={snapshot?.email ?? ""} deleted={unitDeleted} elsewhere={elsewhere} />
+        <EditContext self={isSelf} status={editStatus} review={editReview} email={snapshot?.email ?? ""} deleted={unitDeleted} elsewhere={elsewhere} />
       ) : draftInfo ? (
         <p className="flex items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600">
           <Save className="h-3.5 w-3.5" /> Draft · last saved {formatDate(draftInfo.savedAt, true)}
@@ -403,7 +419,7 @@ export function RegistrationForm({
       ) : null}
 
       {/* §3.1 Unit details */}
-      <Section icon={<Building2 className="h-4 w-4 text-teal-600" />} title="1 · Unit Details">
+      <Section id="reg-unit" icon={<Building2 className="h-4 w-4 text-teal-600" />} title="1 · Unit Details">
         <div className="grid gap-4 sm:grid-cols-2">
           <Field label="Name of unit" error={fieldError("name")}>
             {text("name", "e.g. Pali Road Processors")}
@@ -475,7 +491,7 @@ export function RegistrationForm({
       </Section>
 
       {/* §3.2 Consent details */}
-      <Section icon={<FileText className="h-4 w-4 text-teal-600" />} title="2 · Consent Details">
+      <Section id="reg-consent" icon={<FileText className="h-4 w-4 text-teal-600" />} title="2 · Consent Details">
         <div className="grid gap-4 sm:grid-cols-2">
           <Field label="Consent Order No." error={fieldError("consentOrderNo")}>
             {text("consentOrderNo", "e.g. 2021-2022/TCD/7197")}
@@ -493,7 +509,7 @@ export function RegistrationForm({
       </Section>
 
       {/* §3.3 Hazardous waste */}
-      <Section icon={<Recycle className="h-4 w-4 text-teal-600" />} title="3 · Hazardous Waste Details">
+      <Section id="reg-hwm" icon={<Recycle className="h-4 w-4 text-teal-600" />} title="3 · Hazardous Waste Details">
         <div className="grid gap-4 sm:grid-cols-2">
           <Field label="HWM Authorization No." error={fieldError("hwmAuthNo")}>
             {text("hwmAuthNo", "e.g. RPCB/HWM/2023-2024/TCD/HSW/12")}
@@ -507,26 +523,35 @@ export function RegistrationForm({
           <Field label="Authorization validity — to" error={fieldError("hwmValidTo")}>
             {date("hwmValidTo")}
           </Field>
-          <Field label="Authorised Quantity per Day (optional)" error={fieldError("authorisedPerDayQuantity")}>
-            <div className="flex gap-2">
-              {decimal("authorisedPerDayQuantity", "e.g. 0.05")}
-              <select {...register("authorisedPerDayUnit")} aria-label="Unit of the quantity per day" className={inputCls + " w-24 shrink-0"}>
-                <option value="MT">MT</option>
-                <option value="KG">kg</option>
-              </select>
+          {(["sludge", "salt"] as const).map((kind) => (
+            <div key={kind} className="sm:col-span-2">
+              <Field label={kind === "sludge" ? "Sludge Authorization Quantity" : "MEE Salt Authorization Quantity"} error={fieldError(`${kind}Quantity`)}>
+                <div className="flex flex-col gap-2 sm:flex-row">
+                  {decimal(`${kind}Quantity`, kind === "sludge" ? "e.g. 1.5" : "e.g. 500")}
+                  {/* Phones: the two dropdowns share a row; wider screens: fixed widths beside the quantity. */}
+                  <div className="grid grid-cols-2 gap-2 sm:flex sm:shrink-0">
+                    <select {...register(`${kind}Unit`)} aria-label={kind === "sludge" ? "Sludge quantity unit" : "MEE Salt quantity unit"} className={inputCls + " sm:w-24"}>
+                      <option value="KG">KG</option>
+                      <option value="MT">MT</option>
+                    </select>
+                    <select {...register(`${kind}Period`)} aria-label={kind === "sludge" ? "Sludge quantity period" : "MEE Salt quantity period"} className={inputCls + " sm:w-36"}>
+                      <option value="PER_DAY">Per Day</option>
+                      <option value="PER_ANNUM">Per Annum</option>
+                    </select>
+                  </div>
+                </div>
+                <p className="mt-1 text-xs text-teal-600">
+                  {authLine(kind) ??
+                    (kind === "salt" && !isSelf
+                      ? "Leave blank if not known yet: the unit then shows its registration as incomplete."
+                      : "The quantity, unit and period stated in the authorization.")}
+                </p>
+                {kind === "sludge" && legacyPerDay ? (
+                  <p className="mt-1 text-xs text-slate-500">Also on record from before: {legacyPerDay}. It is kept as it was and no longer entered here.</p>
+                ) : null}
+              </Field>
             </div>
-            <p className="mt-1 text-xs text-teal-600">{kgLine(perDay, "authorisedPerDayUnit", "day") ?? "Leave blank if the authorisation states no daily quantity."}</p>
-          </Field>
-          <Field label="Authorised Quantity per Year" error={fieldError("authorisedPerYearQuantity")}>
-            <div className="flex gap-2">
-              {decimal("authorisedPerYearQuantity", "e.g. 15.42")}
-              <select {...register("authorisedPerYearUnit")} aria-label="Unit of the quantity per year" className={inputCls + " w-24 shrink-0"}>
-                <option value="MT">MT</option>
-                <option value="KG">kg</option>
-              </select>
-            </div>
-            <p className="mt-1 text-xs text-teal-600">{kgLine(perYear, "authorisedPerYearUnit", "year") ?? "Required. Not calculated from the daily quantity."}</p>
-          </Field>
+          ))}
           <Field label="TSDF name" error={fieldError("tsdfName")}>
             {text("tsdfName", "TSDF facility name")}
           </Field>
@@ -551,7 +576,7 @@ export function RegistrationForm({
       </Section>
 
       {/* §3.4 Signatory */}
-      <Section icon={<UserCheck className="h-4 w-4 text-teal-600" />} title="4 · Authorised Signatory">
+      <Section id="reg-signatory" icon={<UserCheck className="h-4 w-4 text-teal-600" />} title="4 · Authorised Signatory">
         <div className="grid gap-4 sm:grid-cols-2">
           <Field label="Name of authorised signatory" error={fieldError("signatoryName")}>
             {text("signatoryName", "Signatory name")}
@@ -563,7 +588,7 @@ export function RegistrationForm({
       </Section>
 
       {/* §3.5 Plant capacity */}
-      <Section icon={<Droplets className="h-4 w-4 text-teal-600" />} title="5 · Plant Capacity (all in KLD)">
+      <Section id="reg-capacity" icon={<Droplets className="h-4 w-4 text-teal-600" />} title="5 · Plant Capacity (all in KLD)">
         <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
           <Field label="ETP capacity (KLD)" error={fieldError("etpCapacity")}>
             {decimal("etpCapacity")}
@@ -595,7 +620,11 @@ export function RegistrationForm({
           <div className="rounded-xl border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900">
             <p className="flex items-center gap-2 font-semibold">
               <TriangleAlert className="h-4 w-4 shrink-0" />
-              {check.missing.length
+              {isSelf
+                ? check.invalid.length
+                  ? `To save, fix ${check.invalid.length} field${check.invalid.length === 1 ? "" : "s"}.`
+                  : `${check.missing.length} detail${check.missing.length === 1 ? "" : "s"} still to fill in. Save what you have now and finish later.`
+                : check.missing.length
                 ? `To submit, complete ${check.missing.length} required field${check.missing.length === 1 ? "" : "s"}${check.invalid.length ? ` and fix ${check.invalid.length}` : ""}.`
                 : `To submit, fix ${check.invalid.length} field${check.invalid.length === 1 ? "" : "s"}.`}
             </p>
@@ -629,26 +658,45 @@ export function RegistrationForm({
                 Show missing fields
               </button>
             ) : null}
-            <p className="mt-2 text-xs">{editingId ? "Changes are saved only once every field is complete." : "You can still Save as Draft and finish later."}</p>
+            <p className="mt-2 text-xs">
+              {isSelf
+                ? "Nothing here is required to save. Your registration counts as complete once every detail, both authorizations and the three documents are in."
+                : editingId
+                  ? "Changes are saved only once every field is complete."
+                  : "You can still Save as Draft and finish later."}
+            </p>
           </div>
         ) : null}
 
-        <label className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-slate-200 bg-slate-50 p-3 text-sm text-slate-800">
-          <input
-            type="checkbox"
-            checked={confirmed}
-            onChange={(e) => {
-              setConfirmed(e.target.checked);
-              if (e.target.checked) setShowRequired(true);
-            }}
-            className="mt-0.5 h-4 w-4 shrink-0 accent-teal-600"
-          />
-          <span>I confirm that all registration details are complete and verified.</span>
-        </label>
+        {isSelf ? null : (
+          <label className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-slate-200 bg-slate-50 p-3 text-sm text-slate-800">
+            <input
+              type="checkbox"
+              checked={confirmed}
+              onChange={(e) => {
+                setConfirmed(e.target.checked);
+                if (e.target.checked) setShowRequired(true);
+              }}
+              className="mt-0.5 h-4 w-4 shrink-0 accent-teal-600"
+            />
+            <span>I confirm that all registration details are complete and verified.</span>
+          </label>
+        )}
         {nothingToSave ? <p className="text-xs text-slate-500">No changes yet.</p> : null}
 
         <div className="flex flex-col gap-2 sm:flex-row">
-          {editingId ? (
+          {isSelf ? (
+            <Button
+              type="button"
+              variant="outline"
+              size="lg"
+              disabled={!isDirty || !!busy}
+              onClick={() => snapshot && reset(snapshot)}
+              className="h-12 rounded-xl sm:w-48"
+            >
+              Discard changes
+            </Button>
+          ) : editingId ? (
             <Button asChild variant="outline" size="lg" className="h-12 rounded-xl sm:w-40">
               <Link href={`/dashboard/industries?focus=${editingId}`}>Cancel</Link>
             </Button>
@@ -684,14 +732,16 @@ export function RegistrationForm({
   );
 }
 
-/** Edit mode: the unit's status and anything that changed under the open form. */
+/** Edit mode: the unit's status and anything that changed under the open form. A factory's own page shows its status itself. */
 function EditContext({
+  self,
   status,
   review,
   email,
   deleted,
   elsewhere,
 }: {
+  self: boolean;
   status?: RegistrationStatus | null;
   review?: RegistrationReview | null;
   email: string;
@@ -708,6 +758,7 @@ function EditContext({
           Changed elsewhere since you opened this form: {elsewhere.join(", ")}. Reload the page to see the current details.
         </p>
       ) : null}
+      {self ? null : (
       <div className="grid gap-2 rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs text-slate-600 sm:grid-cols-2">
         <p>
           Registration status:{" "}
@@ -719,6 +770,7 @@ function EditContext({
           <span className="block">The login is not changed here. Reset its password from the unit&apos;s details on Industries.</span>
         </p>
       </div>
+      )}
     </div>
   );
 }
@@ -726,9 +778,9 @@ function EditContext({
 const inputCls =
   "h-10 w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-sm text-slate-900 outline-none transition-colors placeholder:text-slate-400 focus:border-teal-400 focus:bg-white";
 
-function Section({ icon, title, children }: { icon: React.ReactNode; title: string; children: React.ReactNode }) {
+function Section({ id, icon, title, children }: { id?: string; icon: React.ReactNode; title: string; children: React.ReactNode }) {
   return (
-    <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:p-6">
+    <div id={id} className="scroll-mt-24 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:p-6">
       <h2 className="mb-3 flex items-center gap-2 font-display text-sm font-bold uppercase tracking-wide text-slate-800">
         {icon} {title}
       </h2>

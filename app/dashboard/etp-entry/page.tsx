@@ -25,6 +25,10 @@ import {
   resolveCarryForward,
   authorisationUsage,
   authorisedQuantityWarning,
+  formatAuthorisation,
+  saltAuthorisation,
+  sludgeAuthorisation,
+  sludgeUsageLimitKg,
   parseDailyValue,
   previousCalendarDay,
   round2,
@@ -501,8 +505,12 @@ export default function EtpEntryPage() {
     );
   }, [etpEntries, industryId, entryDate, industry?.hwmValidFrom, industry?.hwmValidTo]);
   const projectedSludge = round2(priorSludgeDispatch + num(sludge.dispatch));
-  const usage = authorisationUsage(projectedSludge, industry?.authorisedQuantityKg);
-  const warnLevel = authorisedQuantityWarning(projectedSludge, industry?.authorisedQuantityKg);
+  // Measured against a per-annum authorisation only: a per-day figure is never multiplied up.
+  const sludgeLimitKg = sludgeUsageLimitKg(industry);
+  const usage = authorisationUsage(projectedSludge, sludgeLimitKg);
+  const warnLevel = authorisedQuantityWarning(projectedSludge, sludgeLimitKg);
+  const authNoteOf = (a: ReturnType<typeof sludgeAuthorisation>, what: string) =>
+    a ? `Authorised: ${formatAuthorisation(a)}.` : `${what} authorisation: Pending. Add it on My Registration.`;
 
   /**
    * Whether a ledger's opening is a hand-set stock count (an anchor a later correction of an earlier
@@ -764,8 +772,22 @@ export default function EtpEntryPage() {
       <div className="rounded-2xl border border-border bg-card p-4 sm:p-6">
         <SectionTitle icon={<Trash2 className="h-4 w-4" />}>Daily Sludge &amp; MEE-Salt Ledgers (kg)</SectionTitle>
         <div className="mt-4 grid gap-4 lg:grid-cols-2">
-          <LedgerCard title="Daily ETP Sludge Entry" noun="Sludge" state={sludge} setState={setSludge} needsManifest={sludgeNeedsManifest} />
-          <LedgerCard title="ATFD Salt (MEE Section) / PAN Salt (MEE)" noun="Salt" state={salt} setState={setSalt} needsManifest={saltNeedsManifest} authNote="Authorisation quantity not configured for MEE salt." />
+          <LedgerCard
+            title="Daily ETP Sludge Entry"
+            noun="Sludge"
+            state={sludge}
+            setState={setSludge}
+            needsManifest={sludgeNeedsManifest}
+            authNote={authNoteOf(sludgeAuthorisation(industry), "Sludge")}
+          />
+          <LedgerCard
+            title="ATFD Salt (MEE Section) / PAN Salt (MEE)"
+            noun="Salt"
+            state={salt}
+            setState={setSalt}
+            needsManifest={saltNeedsManifest}
+            authNote={authNoteOf(saltAuthorisation(industry), "MEE Salt")}
+          />
         </div>
         {usage.configured ? (
           <div className={`mt-3 rounded-xl border p-3 text-sm ${warnLevel === "exceeded" ? "border-red-500/40 bg-red-500/10 text-red-600" : warnLevel === "approaching" ? "border-amber-500/40 bg-amber-500/10 text-amber-600" : "border-border bg-muted/30 text-muted-foreground"}`}>

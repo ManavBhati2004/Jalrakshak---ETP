@@ -25,6 +25,9 @@ const MAP: Record<string, Tone> = {
   verification: "info",
   submitted: "info",
   draft: "muted",
+  // registration completeness
+  incomplete: "warning",
+  complete: "success",
   acknowledged: "info",
   suspended: "danger",
   "non-reporting": "danger",

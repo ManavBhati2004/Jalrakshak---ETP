@@ -173,6 +173,21 @@ export async function listDocuments(industryId: string): Promise<Partial<Record<
   return out;
 }
 
+/** The slots holding a complete PDF upload (a slot with only a remark has no PDF on file). */
+export function documentsOnFile(docs: Partial<Record<EtpDocumentType, EtpDocumentMeta>>): EtpDocumentType[] {
+  return (Object.keys(docs) as EtpDocumentType[]).filter((k) => docs[k]?.complete === true);
+}
+
+/** A unit's slots holding a complete PDF upload, or null when they could not be read. Metadata only, never the PDFs. */
+export async function listDocumentsOnFile(industryId: string): Promise<EtpDocumentType[] | null> {
+  try {
+    const snap = await getDocs(collection(db, "industries", industryId, "docs"));
+    return snap.docs.filter((d) => (d.data() as EtpDocumentMeta)?.complete === true).map((d) => d.id as EtpDocumentType);
+  } catch {
+    return null;
+  }
+}
+
 /** Live view of a unit's documents. `onError` fires if they cannot be read at all. */
 export function subscribeDocuments(
   industryId: string,

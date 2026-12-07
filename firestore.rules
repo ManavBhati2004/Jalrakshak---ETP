@@ -152,7 +152,9 @@ service cloud.firestore {
     // An unfinished unit registration, shared by the Monitoring Body's officers until it is
     // submitted. A unit can never read one. The form's fields are whitelisted - so the unit's login
     // password can never be stored here - and each is size-checked (the list mirrors
-    // REGISTRATION_FIELDS in lib/data/registration.ts; a unit test keeps the two in step). `rev`
+    // REGISTRATION_FIELDS in lib/data/registration.ts, plus the four sludge keys drafts held before
+    // Dec 2026 (LEGACY_DRAFT_KEYS), so a page opened before that update can still save; a unit test
+    // keeps the lists in step). `rev`
     // steps by one on every save, so a save from an officer's older copy is refused instead of
     // silently overwriting another officer's newer one.
     function optStr(m, k, max) {
@@ -164,6 +166,7 @@ service cloud.firestore {
         && m.keys().hasOnly(['name', 'ownerName', 'address', 'area', 'tehsil', 'district', 'misId', 'mobile', 'email',
                              'consentOrderNo', 'consentOrderDate', 'consentValidFrom', 'consentValidTo',
                              'hwmAuthNo', 'hwmAuthDate', 'hwmValidFrom', 'hwmValidTo',
+                             'sludgeQuantity', 'sludgeUnit', 'sludgePeriod', 'saltQuantity', 'saltUnit', 'saltPeriod',
                              'authorisedPerDayQuantity', 'authorisedPerDayUnit', 'authorisedPerYearQuantity', 'authorisedPerYearUnit',
                              'hwmRemarks', 'tsdfName', 'tsdfAddress', 'signatoryName', 'signatoryDesignation',
                              'etpCapacity', 'maxEffluentGeneration', 'meeCapacity', 'roStage1', 'roStage2', 'roStage3', 'roStage4'])
@@ -184,6 +187,12 @@ service cloud.firestore {
         && optStr(m, 'hwmAuthDate', 10)
         && optStr(m, 'hwmValidFrom', 10)
         && optStr(m, 'hwmValidTo', 10)
+        && optStr(m, 'sludgeQuantity', 12)
+        && optStr(m, 'sludgeUnit', 2)
+        && optStr(m, 'sludgePeriod', 9)
+        && optStr(m, 'saltQuantity', 12)
+        && optStr(m, 'saltUnit', 2)
+        && optStr(m, 'saltPeriod', 9)
         && optStr(m, 'authorisedPerDayQuantity', 12)
         && optStr(m, 'authorisedPerDayUnit', 2)
         && optStr(m, 'authorisedPerYearQuantity', 12)
@@ -233,7 +242,8 @@ service cloud.firestore {
     // never forge one. A decision follows the lifecycle: a submitted registration is approved or
     // rejected (a rejection needs a remark), and a rejected one may be submitted again. A unit with
     // no record yet (registered before decisions existed) may get any first one. The record is
-    // removed only together with its unit.
+    // removed only together with its unit. The unit itself may take one step: send its REJECTED
+    // registration back as SUBMITTED (My Registration), never deciding one.
     match /registrationReviews/{industryId} {
       allow read: if isAdmin() || ownsIndustry(industryId);
       allow create, update: if isAdmin()
@@ -250,6 +260,15 @@ service cloud.firestore {
                     && (resource == null
                         || (resource.data.status == 'SUBMITTED' && request.resource.data.status in ['APPROVED', 'REJECTED'])
                         || (resource.data.status == 'REJECTED' && request.resource.data.status == 'SUBMITTED'));
+      allow update: if ownsIndustry(industryId)
+                    && resource.data.status == 'REJECTED'
+                    && request.resource.data.keys().hasAll(['status', 'remark', 'at', 'byUid', 'byEmail'])
+                    && request.resource.data.keys().hasOnly(['status', 'remark', 'at', 'byUid', 'byEmail'])
+                    && request.resource.data.status == 'SUBMITTED'
+                    && request.resource.data.remark == ''
+                    && request.resource.data.at == request.time
+                    && request.resource.data.byUid == request.auth.uid
+                    && request.resource.data.byEmail == request.auth.token.email;
       allow delete: if isAdmin()
                     && !existsAfter(/databases/$(database)/documents/industries/$(industryId));
     }

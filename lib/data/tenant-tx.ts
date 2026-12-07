@@ -15,8 +15,9 @@
 
 import { doc, runTransaction, type DocumentReference, type DocumentSnapshot, type Transaction } from "firebase/firestore";
 import { db } from "@/lib/firebase";
-import { isNewerThanKnown, lastWriteAt, markSynced, quiesceLocalWrites, shardByIndustry, type IndustrySlice } from "@/lib/data/firestore-storage";
+import { isNewerThanKnown, lastWriteAt, markSynced, quiesceLocalWrites, retiredUnitIds, shardByIndustry, type IndustrySlice } from "@/lib/data/firestore-storage";
 import { useDataStore } from "@/lib/store/data";
+import { nextIndustryId } from "@/lib/utils";
 
 export type TenantTxResult<R> = { ok: true; result: R; wrote: boolean } | { ok: false; error: string };
 
@@ -85,4 +86,50 @@ export async function patchTenantSlice<R>(
     if (code === "aborted" || code === "failed-precondition") return { ok: false, error: "The data changed while saving. Please try again." };
     return { ok: false, error: "Could not save. Check your connection and try again." };
   }
+}
+
+/**
+ * Create a new unit, only under an id that no document holds yet - never overwriting one.
+ *
+ * The id is the next after every unit and deleted id this client knows. A factory can now register
+ * itself on the server at any moment, so this client's list may be a second behind: if a document
+ * already exists under the id, the next id is tried. `also` adds writes to the same transaction
+ * (the registration's SUBMITTED record), so the unit never exists without them.
+ */
+export async function createUnitIfFree(
+  build: (id: string) => { slice: IndustrySlice; ownerUid: string },
+  opts: { also?: (tx: Transaction, id: string) => void; attempts?: number } = {},
+): Promise<{ ok: true; id: string; slice: IndustrySlice } | { ok: false; error: string }> {
+  const tried = [...useDataStore.getState().industries.map((i) => i.id), ...retiredUnitIds];
+  let id = nextIndustryId(tried);
+  for (let attempt = 0; attempt < (opts.attempts ?? 5); attempt++) {
+    const ref = doc(db, "industries", id);
+    try {
+      const out = await runTransaction(db, async (tx) => {
+        if ((await tx.get(ref)).exists()) return null;
+        const { slice, ownerUid } = build(id);
+        const json = JSON.stringify(slice);
+        const updatedAt = Math.max(Date.now(), (lastWriteAt.get(id) ?? 0) + 1);
+        tx.set(ref, { json, industryId: id, updatedAt, ownerUid });
+        opts.also?.(tx, id);
+        return { slice, json, updatedAt };
+      });
+      if (!out) {
+        tried.push(id);
+        id = nextIndustryId(tried);
+        continue;
+      }
+      // Installed without persisting (the server already holds exactly this), and cached, so the
+      // next store write sees nothing to send for the new unit.
+      useDataStore.getState().applyCommittedSlice(id, out.slice);
+      const own = shardByIndustry(useDataStore.getState()).get(id);
+      markSynced(id, own ? JSON.stringify(own) : out.json, out.updatedAt);
+      return { ok: true, id, slice: out.slice };
+    } catch (e) {
+      const code = (e as { code?: string }).code ?? "";
+      if (code === "permission-denied") return { ok: false, error: "You do not have permission to register a unit." };
+      return { ok: false, error: "Could not register the unit. Check your connection and try again." };
+    }
+  }
+  return { ok: false, error: "Could not find a free unit number. Try again." };
 }

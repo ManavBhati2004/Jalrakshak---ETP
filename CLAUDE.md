@@ -1,14 +1,14 @@
 # CLAUDE.md — JalRakshak ETP project guide
 
-Authoritative guide for working in this repo. Read this first; it reflects the codebase as of commit `8c5c6ec` (per-tenant Firestore era).
+Authoritative guide for working in this repo. Read this first. Written at commit `8c5c6ec` (per-tenant Firestore era) and kept current with each version since (see Versions & rollback); last updated for v52 (Dec 2026).
 
 ## What this is
 
-**RSPCB JalRakshak — ETP** is a smart wastewater-monitoring & compliance platform for **individual Effluent Treatment Plant (ETP)** textile units in the Balotra cluster, for the Rajasthan State Pollution Control Board (RSPCB). It is a **client-only Next.js app** (no API routes / server actions) that talks **directly to Firebase Auth + Firestore** from the browser. Presentation-grade, but with a real backend and real per-tenant access control.
+**RSPCB JalRakshak — ETP** is a smart wastewater-monitoring & compliance platform for **individual Effluent Treatment Plant (ETP)** textile units in the Balotra cluster, for the Rajasthan State Pollution Control Board (RSPCB). It is a **client-first Next.js app** that talks **directly to Firebase Auth + Firestore** from the browser, with two small server routes for what a browser cannot do safely (see below). Presentation-grade, but with a real backend and real per-tenant access control.
 
 Two user roles:
 - **`monitoring-admin`** — the RSPCB regulator ("Monitoring Body"); sees/administers **every** ETP unit.
-- **`etp`** — an industry operating its own ETP; self-registers and sees **only its own** unit.
+- **`etp`** — an industry operating its own ETP; sees **only its own** unit. Registered by the Monitoring Body, or registers itself at `/register` with only its factory name, Gmail ID and a password (v52), then completes its details on My Registration.
 
 ## Commands
 
@@ -28,8 +28,13 @@ Next.js 16 (App Router) · React 19 · TypeScript · Tailwind CSS v4 · shadcn/u
 
 ## Architecture (read this before any data change)
 
-### Client-only, Firebase-backed
-There is **no server layer**. `lib/firebase.ts` initializes the client SDK from `NEXT_PUBLIC_FIREBASE_*` env vars with the **real public web config hardcoded as fallback** (so deploys need zero Vercel env vars). The Firebase web API key is committed on purpose — it is public by design; **`firestore.rules` is the entire security boundary.**
+### Client-first, Firebase-backed
+`lib/firebase.ts` initializes the client SDK from `NEXT_PUBLIC_FIREBASE_*` env vars with the **real public web config hardcoded as fallback**. The Firebase web API key is committed on purpose — it is public by design; **`firestore.rules` is the security boundary** for everything the browser does.
+
+Two server routes use the Firebase Admin SDK (`lib/server/firebase-admin.ts`), which bypasses the rules, so each checks everything itself:
+- `app/api/admin/unit-password` (v47): the Monitoring Body resets a unit login's password (caller's ID token must be a `monitoring-admin`).
+- `app/api/register` (v52): a factory registers itself. Public, so it validates every input (`lib/data/self-registration.ts`, Gmail only), allows 5 attempts per network address per hour (`signupThrottle/{sha256(ip)}`, a collection no rule opens to browsers), and in ONE transaction allocates the next `IND-###` after every unit and retired id, `create`s the unit (never over an existing one), the linked `etp` profile and a SUBMITTED `registrationReviews` record. If that fails, the new Auth user is deleted.
+- Both need `FIREBASE_SERVICE_ACCOUNT` (the key's JSON, or base64) in the Vercel project's env; **never in the repo**. Set on the psi project; NOT on `jalrakshak-etp.vercel.app`, where both routes answer 503 ("not available on this site yet"). Locally they run against the emulators with no key (`FIREBASE_AUTH_EMULATOR_HOST` + `FIRESTORE_EMULATOR_HOST`).
 
 ### Three Zustand stores
 - **`useAuthStore`** (`lib/store/auth.ts`) — session: `uid, role, industryId, isAuthed, authReady`. `setSession` is called by the Firebase auth listener (authoritative). `login()` is an optimistic post-signin set. `logout()` signs out + resets data (guarded so it doesn't persist).
@@ -58,14 +63,17 @@ Headless (renders `null`), the **only** driver of data-store hydration. On `onAu
 
 ### Security model (`firestore.rules` — the real enforcement)
 - `users/{uid}`: read/update your own only; **create forces `role == 'etp'`** and **update keeps role immutable** → clients cannot self-assign `monitoring-admin` (regulators are provisioned out-of-band via console/Admin SDK).
-- `industries/{id}`: **read** = `isAdmin() || ownsIndustry(id)`; **create** = admin, or a signed-in user stamping `ownerUid == own uid` (self-registration); **update** = admin, or the owner (matched by profile `industryId` or the `ownerUid` stamp); **delete** = admin only. Everything else denied.
+- `industries/{id}`: **read** = `isAdmin() || ownsIndustry(id)`; **create** = Monitoring Body only, never a retired id (a factory's own unit is created by `app/api/register` with the Admin SDK); **update** = admin, or the owner (matched by profile `industryId` or the `ownerUid` stamp) - the owner may rewrite its whole `json`, so nothing it must not decide may live there; **delete** = admin only, in the batch that retires the id. Everything else denied.
 - Client-side scoping (`firestoreStorage` write filter, `StoreHydrator` role-scoped load, `canAccessPath`/nav `roles`) **mirrors** the rules for UX but is **not** the boundary — the rules are.
 - `registrationDrafts/{id}` (v49): unfinished unit registrations, **Monitoring Body only**, shared by all officers. The form keys are whitelisted in `draftDataOk` (no `password`, ever; a vitest keeps the list in step with `REGISTRATION_FIELDS`), and `rev` must step by one per save, so a stale copy is refused.
-- `registrationReviews/{industryId}` (v49): the latest registration decision, SUBMITTED → APPROVED / REJECTED (remark required) and REJECTED → SUBMITTED. Monitoring Body writes, the owning unit may read; deleted only in the same batch as its unit. A unit with no record is Submitted while `status == "pending"`, else Approved.
+- `registrationReviews/{industryId}` (v49): the latest registration decision, SUBMITTED → APPROVED / REJECTED (remark required) and REJECTED → SUBMITTED. Monitoring Body decides, the owning unit may read; deleted only in the same batch as its unit. A unit with no record is Submitted while `status == "pending"`, else Approved - which a unit could fake by editing its own `status`, so every new unit (either path) gets its record in the same transaction that creates it. v52: the owning unit may move its own record REJECTED → SUBMITTED, with no remark, stamped as itself - nothing else.
+- `signupThrottle/{hash}` (v52): written only by `app/api/register`; no rule matches it, so no browser can read or reset a count.
 
-### Registration (v49)
-- The Monitoring Body's form (`components/dashboard/registration-form.tsx`) runs in three modes: new, `?draft=<id>` and edit (`/dashboard/industries/[id]/edit`, only changed fields saved, refused if one changed elsewhere since opening). All checks live in the pure `lib/data/registration.ts` (`validateRegistration`); Firestore calls in `lib/data/registration-ops.ts`.
-- **Authorised quantity:** the long-standing `authorisedQuantityKg` / `authorisedSourceQuantity` / `authorisedSourceUnit` trio IS the **per-year** figure (required); `authorisedPerDay*` is the optional per-day one; `hwmRemarks` the remarks. Never derive one from the other. The sludge warning still reads `authorisedQuantityKg`. Display via `authorisedQuantities` / `formatAuthorisedQuantities` (`lib/data/etp-calc.ts`).
+### Registration (v49, v52)
+- The registration form (`components/dashboard/registration-form.tsx`) runs in four modes: the Monitoring Body's new, `?draft=<id>` and edit (`/dashboard/industries/[id]/edit`), and the factory's own `self` (`/dashboard/registration`, My Registration, v52: saves whatever is filled in if valid; no login fields; no MIS-ID uniqueness check, the officer sees duplicates). Edits save only changed fields, refused if one changed elsewhere since opening. All checks live in the pure `lib/data/registration.ts` (`validateRegistration`, `registrationCompleteness`); Firestore calls in `lib/data/registration-ops.ts`.
+- **New units are created only with `create` semantics:** the officer's form through `createRegisteredUnit` → `createUnitIfFree` (`lib/data/tenant-tx.ts`: a transaction that takes the next FREE id, writes the SUBMITTED record with it, installs it via `applyCommittedSlice`); a factory through `app/api/register`. Both build the records with `lib/data/unit-records.ts`. Never write a new unit through the store's persistence (`writeSlice` merges over whatever is there).
+- **Sludge & MEE Salt authorizations (v52):** each is quantity + unit (KG/MT) + period (Per Day / Per Annum), stored separately: sludge in the long-standing trio `authorisedSourceQuantity` / `authorisedSourceUnit` / `authorisedQuantityKg` plus `authorisedPeriod` (absent = Per Annum: units saved before v52 had a per-year figure); salt in `saltAuthorised{Quantity,Unit,Kg,Period}`. Read them through `sludgeAuthorisation` / `saltAuthorisation`, show them with `formatAuthorisation` ("1.5 MT / Per Annum"; `lib/data/etp-calc.ts`). The 80% sludge warning compares against a **per-annum** figure only (`sludgeUsageLimitKg`); a per-day one is never multiplied up. The v49 per-day sludge fields (`authorisedPerDay*`, 16 live units) are legacy: never written any more, shown as a note (`legacySludgePerDay`). Drafts saved before v52 hold `authorisedPerYear*` / `authorisedPerDay*` keys: `normalizeRegistrationValues` converts them, and the rules still accept them (`LEGACY_DRAFT_KEYS`).
+- **Complete** (`registrationCompleteness`, informational only - never blocks the logbook, saving, or a decision) = every detail the form requires + both authorizations + the CTE, CTO and Authorization PDFs (`docs/{type}.complete`). A submitted registration that lacks something shows as Incomplete; the officer may still approve it (the decision block lists what is missing). The officer's form requires the sludge figure but not salt, so any existing unit can still be edited. A factory's edits never change its decision (an approved registration stays approved).
 - Leaving a dirty form asks first (`lib/hooks/use-unsaved-changes-guard.ts`; code-started navigation goes through `guardedNavigate`), and a per-tab recovery copy (`lib/data/registration-recovery.ts`, never the password) covers browser Back.
 - The dashboard's `AnimatePresence` page transition mounts each new page twice (~0.3 s apart): keep deep-link state such as `?focus=` in the URL rather than reading it once and clearing it.
 
@@ -79,7 +87,9 @@ app/                              Next.js App Router
                                   .dark (deep-slate, unused on dashboard), .theme-dash (light indigo — the dashboard)
   page.tsx                        "/" → <LandingExperience/> (3D scroll landing)
   login/page.tsx                  "/login" sign-in ONLY (show-pw; demo accounts shown)
-  register/page.tsx               "/register" public self-registration (input filters + password checklist)
+  register/page.tsx               "/register" a factory registers itself: name, Gmail ID, password (v52)
+  api/register/route.ts           POST: creates the factory's login, unit, profile and SUBMITTED record (Admin SDK, rate-limited)
+  api/admin/unit-password/route.ts POST: the Monitoring Body resets a unit's password (Admin SDK)
   dashboard/
     layout.tsx                    wraps children in .theme-dash → <DashboardShell/>
     page.tsx                      "/dashboard" role split: admin→<AdminOverview/>, etp→<EtpOverview/>
@@ -89,6 +99,7 @@ app/                              Next.js App Router
     industries/register/page.tsx  admin: registration form (new, or ?draft=<id>)
     industries/[id]/edit/page.tsx admin: edit a registered unit with the same form
     profile/page.tsx              both: own profile (officer: Edit Profile → Save Changes / Cancel)
+    registration/page.tsx         etp: My Registration - status, what is missing, the form (`self`), documents
     approvals/page.tsx            admin: approve/reject workflow
     alerts/page.tsx               admin: ack/resolve alerts
     compliance/page.tsx           admin: scorecards
@@ -119,10 +130,18 @@ lib/
   data/firestore-storage.ts       per-tenant shard/merge/sync bridge (THE key file)
   data/seed.ts                    deterministic mock-data generator (mulberry32 PRNG; DEMO_TODAY 2026-06-20)
   data/etp-flow.ts                buildEtpStageFlow/buildEtpFlow — pipeline node builders
+  data/registration.ts            the registration form's pure core: fields, validation, completeness, CSV
+  data/registration-ops.ts        drafts, decisions, createRegisteredUnit, the factory's own save / send-back
+  data/self-registration.ts       the sign-up checks shared by /register and app/api/register
+  data/unit-records.ts            buildNewUnit / buildNewUnitSlice: a new unit's records (both creation paths)
+  data/tenant-tx.ts               patchTenantSlice (per-unit transaction) and createUnitIfFree
+  server/firebase-admin.ts        Admin SDK for the two server routes (FIREBASE_SERVICE_ACCOUNT, or the emulators)
   types.ts                        all domain types (Industry, EtpEntry, FlowMeterReading, Approval, Alert, ...)
   constants.ts                    ROLES, DASHBOARD_NAV, canAccessPath, ALERT_META, COMPLIANCE thresholds
   utils.ts                        cn, formatNumber, displayUnit (KL→m³), formatKLD, toCSV (injection-hardened)
   hooks/{use-hydrated,use-capabilities}.ts   client hydration + device (WebGL/reduced-motion) hooks
+  hooks/use-registration-progress.ts   the factory's own decision + documents (live); every unit's documents on file (officer list)
+components/dashboard/{authorization-details,registration-status}.tsx   the Sludge/MEE Salt cards; the factory's status card, banner and the missing-items checklist
 data/industries.json             seed source: 2 units (IND-019, IND-020), full capacities + PII
 firestore.rules                  per-tenant isolation (the security boundary)
 firebase.json / firestore.indexes.json / .firebaserc   Firebase CLI config (indexes empty)
@@ -153,7 +172,7 @@ firebase.json / firestore.indexes.json / .firebaserc   Firebase CLI config (inde
 ## Deployment
 
 - **Git remotes (two):** `origin` → `github.com/ManavBhati2004/Jalrakshak---ETP`; `inception` → `github.com/inceptionretreats-stack/Jalrakshak---ETP--RSPCB`. **Push to BOTH:** `git push origin main && git push inception main`. (Harmless recurring warning `update_ref failed for refs/remotes/...` — the push still succeeds; resync with `git update-ref refs/remotes/<remote>/main $(git rev-parse HEAD)`.)
-- **Vercel (two projects, both Git-connected → auto-deploy on push):** manav (`jalrakshak-etp.vercel.app`) and inception (`jalrakshak-etp-psi.vercel.app`). No env vars needed (public config is in `lib/firebase.ts`).
+- **Vercel (two projects, both Git-connected → auto-deploy on push):** manav (`jalrakshak-etp.vercel.app`) and inception (`jalrakshak-etp-psi.vercel.app`). The app needs no env vars (public config is in `lib/firebase.ts`) except `FIREBASE_SERVICE_ACCOUNT` for the two server routes (set on psi only; see Architecture).
 - **Firebase project:** `jalrakshak-etp` (region asia-south1, Spark/free), owned by the `inceptionretreats@gmail.com` Google account. Deploy rules with `firebase deploy --only firestore:rules` or the Firebase MCP; verify live with the MCP read tools.
 - Commit style: end messages with the `Co-Authored-By: Claude ...` trailer; only commit/push when asked. Currently the workflow commits directly to `main`.
 
@@ -177,7 +196,7 @@ Every update is ONE commit = ONE version, tagged `vN` so it can be undone. v1–
 
 ## Common tasks
 
-- **Add a field to a unit:** update `Industry` in `lib/types.ts`, the `RegisterInput` + `registerIndustry` in `lib/store/data.ts`, and the form(s) in `app/register/page.tsx` (public) and/or `app/dashboard/industries/register/page.tsx` (admin). Keep type fields optional if only one form supplies them.
+- **Add a registration field to a unit:** `Industry` in `lib/types.ts` (optional); in `lib/data/registration.ts` its `REGISTRATION_FIELDS` entry, `registrationPatchFromValues`, `industryToRegistrationValues`, `STORED_FIELDS` and (if exported) `INDUSTRY_CSV_COLUMNS`; `NewUnitInput` / `buildNewUnit` in `lib/data/unit-records.ts`; the input in `components/dashboard/registration-form.tsx`; and the drafts whitelist `draftDataOk` in `firestore.rules` (a vitest checks it matches). A required field also changes what counts as complete.
 - **Add/modify a store action:** edit `lib/store/data.ts`. It mutates the flat arrays; the persist adapter shards automatically — no Firestore code needed in the action.
 - **Change access rules:** edit `firestore.rules`, deploy, and mirror the client scoping in `firestoreStorage.setItem` / `StoreHydrator` / `canAccessPath` if relevant.
 - **Verify live data:** use the Firebase MCP tools (`firestore_get_document` on `industries/{id}` and `users/{uid}`, `auth_get_users`). Prefer testing against a throwaway `state/qatest`-style doc for writes; never clobber real tenant docs.

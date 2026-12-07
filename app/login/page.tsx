@@ -139,6 +139,12 @@ export default function LoginPage() {
               {!entering && <ArrowRight className="h-4 w-4" />}
             </Button>
           </form>
+          <p className="mt-4 text-center text-sm text-slate-500">
+            New factory?{" "}
+            <Link href="/register" className="font-semibold text-indigo-700 hover:underline">
+              Register your factory
+            </Link>
+          </p>
         </div>
       </div>
     </div>

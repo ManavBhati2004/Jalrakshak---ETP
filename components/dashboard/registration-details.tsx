@@ -1,14 +1,13 @@
-import { authorisedQuantities, type AuthorisedQuantity } from "@/lib/data/etp-calc";
+import { formatAuthorisation, legacySludgePerDay, saltAuthorisation, sludgeAuthorisation } from "@/lib/data/etp-calc";
 import type { Industry } from "@/lib/types";
-import { formatDate, formatNumber } from "@/lib/utils";
+import { formatDate } from "@/lib/utils";
 
-const quantity = (q: AuthorisedQuantity | null, period: string) => (q ? `${formatNumber(q.quantity)} ${q.unit === "MT" ? "MT" : "kg"} per ${period}` : "Not set");
 const validity = (from?: string, to?: string) => (from || to ? `${formatDate(from ?? null)} to ${formatDate(to ?? null)}` : "—");
 const shown = (v: string | number | null | undefined) => (v == null || v === "" ? "—" : String(v));
 
 /** A registered unit's registration details, read-only, section by section as the form has them. */
 export function RegistrationDetails({ industry }: { industry: Industry }) {
-  const q = authorisedQuantities(industry);
+  const legacyPerDay = legacySludgePerDay(industry);
   const sections: { title: string; rows: [string, string][] }[] = [
     {
       title: "Unit details",
@@ -36,8 +35,9 @@ export function RegistrationDetails({ industry }: { industry: Industry }) {
         ["HWM Authorization No.", shown(industry.hwmAuthNo)],
         ["Order date", formatDate(industry.hwmAuthDate ?? null)],
         ["Validity", validity(industry.hwmValidFrom, industry.hwmValidTo)],
-        ["Authorised quantity per day", quantity(q.perDay, "day")],
-        ["Authorised quantity per year", quantity(q.perYear, "year")],
+        ["Sludge authorization", formatAuthorisation(sludgeAuthorisation(industry))],
+        ...(legacyPerDay ? ([["Sludge, recorded earlier", legacyPerDay]] as [string, string][]) : []),
+        ["MEE Salt authorization", formatAuthorisation(saltAuthorisation(industry))],
         ["TSDF", shown(industry.tsdfName)],
         ["TSDF address", shown(industry.tsdfAddress)],
         ["Remarks", shown(industry.hwmRemarks)],

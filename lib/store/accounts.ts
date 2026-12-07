@@ -122,10 +122,14 @@ export interface RegisterUnitInput {
   /**
    * Runs in the ADMIN's primary session: create the industry owned by `ownerUid` and return it.
    * Must resolve only once the owned industry document is actually written: the profile link
-   * below is checked by the rules against that document's `ownerUid`.
+   * below is checked by the rules against that document's `ownerUid`. Throw a
+   * `UnitNotCreated` to stop, with a message for the officer.
    */
   createIndustry: (ownerUid: string) => Promise<{ id: string; name: string }>;
 }
+
+/** Thrown by `createIndustry` when no unit was created; its message is shown to the officer. */
+export class UnitNotCreated extends Error {}
 
 /**
  * Monitoring-Body registration WITH login: creates the operator's Firebase account (via the
@@ -148,12 +152,20 @@ export async function registerUnitWithLogin(
       // The admin (primary session) creates the industry doc, stamped with this operator's ownerUid.
       // Awaited: the rules only let a profile point at an industry whose ownerUid is this user,
       // so the link must not be sent before that document exists.
-      const created = await input.createIndustry(uid);
+      let created: { id: string; name: string };
+      try {
+        created = await input.createIndustry(uid);
+      } catch (e) {
+        // No unit: remove the login just made, so the email can be registered again.
+        await deleteUser(cred.user).catch(() => {});
+        throw e;
+      }
       // Link the profile → industry (as the new user).
       await setDoc(doc(secDb, "users", uid), { industryId: created.id }, { merge: true });
       return { ok: true as const, created };
     });
   } catch (e) {
+    if (e instanceof UnitNotCreated) return { ok: false, error: e.message };
     return { ok: false, error: messageForCode((e as { code?: string }).code ?? "") };
   }
 }

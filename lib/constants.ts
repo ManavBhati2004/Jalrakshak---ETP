@@ -45,6 +45,7 @@ export const DASHBOARD_NAV: NavItem[] = [
   { label: "Dashboard", href: "/dashboard", icon: "LayoutDashboard", group: "Overview", roles: ALL },
   { label: "ETP Data Entry", href: "/dashboard/etp-entry", icon: "ClipboardCheck", group: "Overview", roles: ETP },
   { label: "Monthly Return", href: "/dashboard/monthly-return", icon: "FileSpreadsheet", group: "Overview", roles: ETP },
+  { label: "My Registration", href: "/dashboard/registration", icon: "FileCheck2", group: "Overview", roles: ETP },
   { label: "Alerts", href: "/dashboard/alerts", icon: "BellRing", group: "Overview", roles: ETP },
   { label: "Help Center", href: "/dashboard/help", icon: "LifeBuoy", group: "Overview", roles: ETP },
   { label: "Industries", href: "/dashboard/industries", icon: "Factory", group: "Monitoring", roles: ADMIN },
@@ -68,7 +69,7 @@ export const ADMIN_ONLY_PATHS = [
   "/dashboard/logbook",
   "/dashboard/documents",
 ];
-export const ETP_ONLY_PATHS = ["/dashboard/etp-entry", "/dashboard/help"];
+export const ETP_ONLY_PATHS = ["/dashboard/etp-entry", "/dashboard/help", "/dashboard/registration"];
 
 /** Whether a role may visit a dashboard path (used for redirect gating). */
 export function canAccessPath(role: RoleId, pathname: string): boolean {

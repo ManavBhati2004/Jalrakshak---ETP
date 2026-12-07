@@ -213,18 +213,19 @@ function parseSlice(json: unknown): IndustrySlice | null {
   }
 }
 
-/** Write one industry's slice to its document. Passing `ownerUid` stamps ownership
- *  (used once, at self-registration) and forces the write regardless of dedup. */
-async function writeSlice(id: string, slice: IndustrySlice, ownerUid?: string) {
+/**
+ * Write one industry's slice to its document, unless it is exactly what we last wrote. Never
+ * creates a unit on purpose: a new unit is created by `createUnitIfFree` (Monitoring Body) or the
+ * register route (a factory), both of which refuse to overwrite an existing one.
+ */
+async function writeSlice(id: string, slice: IndustrySlice) {
   const json = JSON.stringify(slice);
-  if (ownerUid === undefined && lastWrittenJson.get(id) === json) return;
+  if (lastWrittenJson.get(id) === json) return;
   lastWrittenJson.set(id, json);
   const at = Date.now();
   lastWriteAt.set(id, at);
-  const payload: Record<string, unknown> = { json, industryId: id, updatedAt: at };
-  if (ownerUid !== undefined) payload.ownerUid = ownerUid;
   try {
-    await setDoc(doc(db, "industries", id), payload, { merge: true });
+    await setDoc(doc(db, "industries", id), { json, industryId: id, updatedAt: at }, { merge: true });
   } catch {
     // best-effort — persistence must never break the UI
   }
@@ -263,12 +264,6 @@ export const firestoreStorage: StateStorage = {
     // no-op: we never delete the whole dataset
   },
 };
-
-/** Create/stamp an operator-owned industry document at self-registration time. */
-export async function writeOwnedIndustry(data: Partial<StoreData>, industryId: string, ownerUid: string) {
-  const slice = shardByIndustry(data).get(industryId) ?? emptySlice();
-  await writeSlice(industryId, slice, ownerUid);
-}
 
 /** Seed every industry document from the local seed dataset (regulator-only; used
  *  the first time an admin signs in against an empty project). */

@@ -4,6 +4,7 @@ import path from "node:path";
 import {
   REGISTRATION_FIELDS,
   REGISTRATION_DRAFT_KEYS,
+  LEGACY_DRAFT_KEYS,
   INDUSTRY_CSV_COLUMNS,
   emptyRegistrationValues,
   normalizeRegistrationValues,
@@ -22,8 +23,10 @@ import {
   approveInSlice,
   industryCsvRow,
   fieldOf,
+  registrationCompleteness,
   type RegistrationValues,
 } from "@/lib/data/registration";
+import { buildNewUnit } from "@/lib/data/unit-records";
 import type { IndustrySlice } from "@/lib/data/firestore-storage";
 import type { Industry, RegistrationReview } from "@/lib/types";
 
@@ -47,8 +50,8 @@ const complete = (over: Partial<RegistrationValues> = {}): RegistrationValues =>
   hwmAuthDate: "2026-01-01",
   hwmValidFrom: "2026-01-01",
   hwmValidTo: "2030-12-31",
-  authorisedPerYearQuantity: "15.42",
-  authorisedPerYearUnit: "MT",
+  sludgeQuantity: "15.42",
+  sludgeUnit: "MT",
   tsdfName: "Test TSDF",
   tsdfAddress: "TSDF Road, Test",
   signatoryName: "Test Signatory",
@@ -137,14 +140,16 @@ describe("validateRegistration — mandatory only at final submission", () => {
     expect(c.complete).toBe(false);
   });
 
-  it("per year is required, per day is optional", () => {
-    expect(keysOf(validateRegistration(complete({ authorisedPerYearQuantity: "" }), NEW).missing)).toContain("authorisedPerYearQuantity");
-    expect(validateRegistration(complete({ authorisedPerDayQuantity: "" }), NEW).complete).toBe(true);
-    expect(validateRegistration(complete({ authorisedPerDayQuantity: "0.05", authorisedPerDayUnit: "KG" }), NEW).complete).toBe(true);
+  it("the officer's form requires the sludge authorisation; MEE salt is optional there", () => {
+    expect(keysOf(validateRegistration(complete({ sludgeQuantity: "" }), NEW).missing)).toContain("sludgeQuantity");
+    expect(validateRegistration(complete({ saltQuantity: "" }), NEW).complete).toBe(true);
+    expect(validateRegistration(complete({ saltQuantity: "500", saltUnit: "KG", saltPeriod: "PER_DAY" }), NEW).complete).toBe(true);
+    const bad = validateRegistration(complete({ sludgePeriod: "WEEKLY", saltUnit: "LB" }), NEW).invalid;
+    expect(Object.fromEntries(bad.map((i) => [i.key, i.message]))).toEqual({ sludgePeriod: "Choose Per Day or Per Annum", saltUnit: "Choose KG or MT" });
   });
 
   it("quantities follow the numeric standard", () => {
-    const msg = (v: string) => validateRegistration(complete({ authorisedPerDayQuantity: v }), NEW).invalid.find((i) => i.key === "authorisedPerDayQuantity")?.message;
+    const msg = (v: string) => validateRegistration(complete({ saltQuantity: v }), NEW).invalid.find((i) => i.key === "saltQuantity")?.message;
     expect(msg("1.234")).toBe("At most 2 decimal places");
     expect(msg("0")).toBe("Must be greater than 0");
     expect(msg("12345678")).toBe("Too large");
@@ -194,24 +199,24 @@ describe("validateRegistration — mandatory only at final submission", () => {
 });
 
 describe("registrationPatchFromValues — what a registration stores", () => {
-  it("per year goes to the long-standing authorised-quantity fields (the warning reads them)", () => {
+  it("the sludge authorisation goes to the long-standing fields, with its period (the warning reads them)", () => {
     const p = registrationPatchFromValues(complete());
-    expect(p.authorisedSourceQuantity).toBe(15.42);
-    expect(p.authorisedSourceUnit).toBe("MT");
-    expect(p.authorisedQuantityKg).toBe(15420);
+    expect([p.authorisedSourceQuantity, p.authorisedSourceUnit, p.authorisedQuantityKg, p.authorisedPeriod]).toEqual([15.42, "MT", 15420, "PER_ANNUM"]);
+    const d = registrationPatchFromValues(complete({ sludgeQuantity: "50", sludgeUnit: "KG", sludgePeriod: "PER_DAY" }));
+    expect([d.authorisedSourceQuantity, d.authorisedSourceUnit, d.authorisedQuantityKg, d.authorisedPeriod]).toEqual([50, "KG", 50, "PER_DAY"]);
   });
 
-  it("per day is stored separately, in its own unit, and never derived", () => {
-    const p = registrationPatchFromValues(complete({ authorisedPerDayQuantity: "50", authorisedPerDayUnit: "KG" }));
-    expect(p.authorisedPerDayQuantity).toBe(50);
-    expect(p.authorisedPerDayUnit).toBe("KG");
-    expect(p.authorisedPerDayKg).toBe(50);
-    expect(p.authorisedQuantityKg).toBe(15420);
+  it("MEE salt is stored separately, with its own unit and period; blank leaves it out", () => {
+    const p = registrationPatchFromValues(complete({ saltQuantity: "500", saltUnit: "KG", saltPeriod: "PER_DAY" }));
+    expect([p.saltAuthorisedQuantity, p.saltAuthorisedUnit, p.saltAuthorisedKg, p.saltAuthorisedPeriod]).toEqual([500, "KG", 500, "PER_DAY"]);
     const none = registrationPatchFromValues(complete());
-    expect(none.authorisedPerDayQuantity).toBeUndefined();
-    expect(none.authorisedPerDayKg).toBeUndefined();
-    // and per year is never computed from per day
-    expect(registrationPatchFromValues(complete({ authorisedPerYearQuantity: "", authorisedPerDayQuantity: "1" })).authorisedQuantityKg).toBeUndefined();
+    expect([none.saltAuthorisedQuantity, none.saltAuthorisedUnit, none.saltAuthorisedKg, none.saltAuthorisedPeriod]).toEqual([undefined, undefined, undefined, undefined]);
+    // the v49 per-day sludge figure is no longer part of what a registration writes
+    expect(Object.keys(none).some((k) => k.startsWith("authorisedPerDay"))).toBe(false);
+  });
+
+  it("a blank MIS ID is left out, never stored as an empty string", () => {
+    expect(registrationPatchFromValues(complete({ misId: "  " })).misId).toBeUndefined();
   });
 
   it("keeps remarks, and sets the derived fields the rest of the app reads", () => {
@@ -233,76 +238,102 @@ describe("drafts", () => {
 
   it("hold only what was filled in, within each field's limit", () => {
     const d = draftDataFrom({ ...emptyRegistrationValues(), name: "Unit", hwmRemarks: "x".repeat(1500) });
-    expect(Object.keys(d).sort()).toEqual(["authorisedPerDayUnit", "authorisedPerYearUnit", "hwmRemarks", "name"]);
+    expect(Object.keys(d).sort()).toEqual(["hwmRemarks", "name", "saltPeriod", "saltUnit", "sludgePeriod", "sludgeUnit"]);
     expect(d.hwmRemarks.length).toBe(1000);
   });
 
-  it("the unit dropdowns alone are not worth saving", () => {
+  it("the dropdowns alone are not worth saving", () => {
     expect(hasDraftContent(emptyRegistrationValues())).toBe(false);
-    expect(hasDraftContent({ ...emptyRegistrationValues(), authorisedPerYearUnit: "KG" })).toBe(false);
+    expect(hasDraftContent({ ...emptyRegistrationValues(), sludgeUnit: "KG", saltPeriod: "PER_DAY" })).toBe(false);
     expect(hasDraftContent({ ...emptyRegistrationValues(), misId: "1" })).toBe(true);
     expect(hasDraftContent({ ...emptyRegistrationValues(), password: "Sample#Pass1" })).toBe(false);
   });
 
-  it("load safely: unknown keys dropped, values capped, a bad unit back to MT", () => {
-    const v = normalizeRegistrationValues({ name: "x".repeat(300), password: "leaked", junk: "y", authorisedPerDayUnit: "TONS", etpCapacity: 500 });
+  it("load safely: unknown keys dropped, values capped, a bad unit back to MT, a bad period to Per Annum", () => {
+    const v = normalizeRegistrationValues({ name: "x".repeat(300), password: "leaked", junk: "y", sludgeUnit: "TONS", saltPeriod: "MONTHLY", etpCapacity: 500 });
     expect(v.name.length).toBe(200);
     expect(v).not.toHaveProperty("junk");
-    expect(v.authorisedPerDayUnit).toBe("MT");
+    expect([v.sludgeUnit, v.saltPeriod]).toEqual(["MT", "PER_ANNUM"]);
     expect(v.etpCapacity).toBe("500");
     expect(Object.keys(v).length).toBe(REGISTRATION_FIELDS.length);
+  });
+
+  it("a draft saved before Dec 2026 keeps its sludge figure: per year becomes per annum, a per-day-only one per day", () => {
+    const year = normalizeRegistrationValues({ name: "A", authorisedPerYearQuantity: "75", authorisedPerYearUnit: "MT", authorisedPerDayUnit: "MT" });
+    expect([year.sludgeQuantity, year.sludgeUnit, year.sludgePeriod]).toEqual(["75", "MT", "PER_ANNUM"]);
+    expect(Object.keys(year)).not.toContain("authorisedPerYearQuantity");
+    const day = normalizeRegistrationValues({ authorisedPerDayQuantity: "50", authorisedPerDayUnit: "KG", authorisedPerYearUnit: "MT" });
+    expect([day.sludgeQuantity, day.sludgeUnit, day.sludgePeriod]).toEqual(["50", "KG", "PER_DAY"]);
+    // a draft in the new shape is never overridden by old keys
+    const fresh = normalizeRegistrationValues({ sludgeQuantity: "2", sludgePeriod: "PER_DAY", authorisedPerYearQuantity: "75" });
+    expect([fresh.sludgeQuantity, fresh.sludgePeriod]).toEqual(["2", "PER_DAY"]);
   });
 
   it("are listed by name and progress", () => {
     expect(draftTitle({ name: "  " })).toBe("Untitled registration");
     expect(draftTitle({ name: "Pali Road" })).toBe("Pali Road");
     const p = draftProgress(draftDataFrom(complete()));
-    expect(p.total).toBe(REGISTRATION_DRAFT_KEYS.length - 2);
-    expect(p.filled).toBe(p.total - 6); // per day, remarks and RO I-IV left empty
+    expect(p.total).toBe(REGISTRATION_DRAFT_KEYS.length - 4); // the four dropdowns are not counted
+    expect(p.filled).toBe(p.total - 6); // MEE salt, remarks and RO I-IV left empty
   });
 });
 
 describe("editing a registered unit", () => {
-  it("a unit from before the split opens with its one quantity as per year", () => {
+  it("a unit from before periods opens with its sludge figure per annum, and no MEE salt", () => {
     const v = industryToRegistrationValues(legacyUnit());
-    expect(v.authorisedPerYearQuantity).toBe("15.42");
-    expect(v.authorisedPerYearUnit).toBe("MT");
-    expect(v.authorisedPerDayQuantity).toBe("");
+    expect([v.sludgeQuantity, v.sludgeUnit, v.sludgePeriod]).toEqual(["15.42", "MT", "PER_ANNUM"]);
+    expect([v.saltQuantity, v.saltUnit, v.saltPeriod]).toEqual(["", "MT", "PER_ANNUM"]);
     expect(v.mobile).toBe("9024488110");
     expect(v.password).toBe("");
     const kgOnly = industryToRegistrationValues(legacyUnit({ authorisedSourceQuantity: undefined, authorisedSourceUnit: undefined }));
-    expect([kgOnly.authorisedPerYearQuantity, kgOnly.authorisedPerYearUnit]).toEqual(["15420", "KG"]);
+    expect([kgOnly.sludgeQuantity, kgOnly.sludgeUnit]).toEqual(["15420", "KG"]);
+  });
+
+  it("a capacity of 0 - a factory that has not entered it - opens blank, as required rather than invalid", () => {
+    const v = industryToRegistrationValues(legacyUnit({ etpCapacity: 0, meeCapacity: 0, maxEffluentGeneration: undefined, permittedKLD: 0 }));
+    expect([v.etpCapacity, v.meeCapacity, v.maxEffluentGeneration]).toEqual(["", "", ""]);
+    const c = validateRegistration(v, { mode: "edit" });
+    expect(keysOf(c.missing)).toEqual(expect.arrayContaining(["etpCapacity", "meeCapacity", "maxEffluentGeneration"]));
+    expect(keysOf(c.invalid)).toEqual([]);
   });
 
   it("only real changes count, never the login", () => {
     const base = industryToRegistrationValues(legacyUnit());
     expect(changedRegistrationKeys(base, { ...base, name: `${base.name}  `, password: "x", email: "other@x" })).toEqual([]);
-    expect(changedRegistrationKeys(base, { ...base, hwmRemarks: "New", authorisedPerDayQuantity: "0.05" })).toEqual(["authorisedPerDayQuantity", "hwmRemarks"]);
+    expect(changedRegistrationKeys(base, { ...base, hwmRemarks: "New", saltQuantity: "500" })).toEqual(["saltQuantity", "hwmRemarks"]);
   });
 
   it("saves only the changed fields and leaves everything else as it is", () => {
     const unit = legacyUnit();
     const snapshot = industryToRegistrationValues(unit);
-    const values = { ...snapshot, authorisedPerDayQuantity: "50", authorisedPerDayUnit: "KG" as const, hwmRemarks: "Daily limit added" };
+    const values = { ...snapshot, saltQuantity: "500", saltUnit: "KG", saltPeriod: "PER_DAY", hwmRemarks: "Salt limit added" };
     const r = applyRegistrationEdit(sliceOf(unit), { values, snapshot, changed: changedRegistrationKeys(snapshot, values) });
     expect(r.ok).toBe(true);
     if (!r.ok) return;
     const next = r.slice.industry!;
-    expect([next.authorisedPerDayQuantity, next.authorisedPerDayUnit, next.authorisedPerDayKg, next.hwmRemarks]).toEqual([50, "KG", 50, "Daily limit added"]);
-    // untouched: per year, the mobile as stored, the contact person, status, custom columns
-    expect([next.authorisedQuantityKg, next.mobile, next.contactPerson, next.status]).toEqual([15420, "+91 90244 88110", "Suresh", "active"]);
+    expect([next.saltAuthorisedQuantity, next.saltAuthorisedUnit, next.saltAuthorisedKg, next.saltAuthorisedPeriod, next.hwmRemarks]).toEqual([500, "KG", 500, "PER_DAY", "Salt limit added"]);
+    // untouched: the sludge authorisation (no period written), the mobile as stored, the contact person, status, custom columns
+    expect([next.authorisedQuantityKg, next.authorisedPeriod, next.mobile, next.contactPerson, next.status]).toEqual([15420, undefined, "+91 90244 88110", "Suresh", "active"]);
     expect(next.customColumns).toEqual(unit.customColumns);
   });
 
-  it("clearing per day removes it; per year changes go to the long-standing fields", () => {
+  it("changing the sludge authorisation writes all its fields and keeps the v49 per-day figure as recorded", () => {
     const unit = legacyUnit({ authorisedPerDayQuantity: 0.05, authorisedPerDayUnit: "MT", authorisedPerDayKg: 50 });
     const snapshot = industryToRegistrationValues(unit);
-    const values = { ...snapshot, authorisedPerDayQuantity: "", authorisedPerYearQuantity: "20", authorisedPerYearUnit: "MT" as const };
+    const values = { ...snapshot, sludgeQuantity: "20", sludgePeriod: "PER_DAY" };
     const r = applyRegistrationEdit(sliceOf(unit), { values, snapshot, changed: changedRegistrationKeys(snapshot, values) });
     if (!r.ok) throw new Error(r.error);
     const next = r.slice.industry!;
-    expect("authorisedPerDayQuantity" in next || "authorisedPerDayKg" in next || "authorisedPerDayUnit" in next).toBe(false);
-    expect([next.authorisedSourceQuantity, next.authorisedQuantityKg]).toEqual([20, 20000]);
+    expect([next.authorisedSourceQuantity, next.authorisedSourceUnit, next.authorisedQuantityKg, next.authorisedPeriod]).toEqual([20, "MT", 20000, "PER_DAY"]);
+    expect([next.authorisedPerDayQuantity, next.authorisedPerDayUnit, next.authorisedPerDayKg]).toEqual([0.05, "MT", 50]);
+  });
+
+  it("clearing the MEE salt authorisation removes all four of its fields", () => {
+    const unit = legacyUnit({ saltAuthorisedQuantity: 1, saltAuthorisedUnit: "MT", saltAuthorisedKg: 1000, saltAuthorisedPeriod: "PER_ANNUM" });
+    const snapshot = industryToRegistrationValues(unit);
+    const r = applyRegistrationEdit(sliceOf(unit), { values: { ...snapshot, saltQuantity: "" }, snapshot, changed: ["saltQuantity"] });
+    if (!r.ok) throw new Error(r.error);
+    expect(["saltAuthorisedQuantity", "saltAuthorisedUnit", "saltAuthorisedKg", "saltAuthorisedPeriod"].filter((k) => k in r.slice.industry!)).toEqual([]);
   });
 
   it("a field changed elsewhere since the form opened refuses the save", () => {
@@ -372,15 +403,64 @@ describe("the rules keep drafts to the form's fields", () => {
   const rules = fs.readFileSync(path.join(process.cwd(), "firestore.rules"), "utf8");
   const block = rules.slice(rules.indexOf("function draftDataOk"), rules.indexOf("function draftOk"));
 
-  it("whitelist exactly the draft keys - no password", () => {
+  // The keys drafts held before Dec 2026 stay accepted, so a page opened before the update can still save.
+  const allowed = [...REGISTRATION_DRAFT_KEYS, ...Object.keys(LEGACY_DRAFT_KEYS)].sort();
+
+  it("whitelist exactly the draft keys, and the old ones - no password", () => {
     const list = block.slice(block.indexOf("hasOnly(["), block.indexOf("])", block.indexOf("hasOnly([")));
     const keys = [...list.matchAll(/'([A-Za-z0-9]+)'/g)].map((m) => m[1]);
-    expect([...keys].sort()).toEqual([...REGISTRATION_DRAFT_KEYS].sort());
+    expect([...keys].sort()).toEqual(allowed);
+    expect(keys).not.toContain("password");
   });
 
   it("size-check every key at the form's own limit", () => {
     const limits = Object.fromEntries([...block.matchAll(/optStr\(m, '([A-Za-z0-9]+)', (\d+)\)/g)].map((m) => [m[1], Number(m[2])]));
-    expect(Object.keys(limits).sort()).toEqual([...REGISTRATION_DRAFT_KEYS].sort());
+    expect(Object.keys(limits).sort()).toEqual(allowed);
     for (const k of REGISTRATION_DRAFT_KEYS) expect([k, limits[k]]).toEqual([k, fieldOf(k).max]);
+    for (const [k, max] of Object.entries(LEGACY_DRAFT_KEYS)) expect([k, limits[k]]).toEqual([k, max]);
+  });
+});
+
+describe("registration completeness", () => {
+  const ALL_DOCS = ["CTE", "CTO", "AUTHORIZATION"] as const;
+  const withSalt = (over: Partial<Industry> = {}) =>
+    legacyUnit({ saltAuthorisedQuantity: 500, saltAuthorisedUnit: "KG", saltAuthorisedKg: 500, saltAuthorisedPeriod: "PER_DAY", ...over });
+  const of = (c: ReturnType<typeof registrationCompleteness>, group: string) => c.missing.filter((m) => m.group === group).map((m) => m.key);
+
+  it("complete: every detail, both authorizations and the three PDFs", () => {
+    expect(registrationCompleteness(withSalt(), ALL_DOCS)).toEqual({ complete: true, missing: [] });
+  });
+
+  it("a unit registered before MEE salt existed is incomplete until it is entered", () => {
+    const c = registrationCompleteness(legacyUnit(), ALL_DOCS);
+    expect(c.complete).toBe(false);
+    expect(c.missing.map((m) => [m.group, m.key])).toEqual([["authorisations", "salt"]]);
+  });
+
+  it("lists each missing document; a Recent Notice is never required", () => {
+    expect(of(registrationCompleteness(withSalt(), ["CTE", "NOTICE"]), "documents")).toEqual(["CTO", "AUTHORIZATION"]);
+  });
+
+  it("a factory that has only signed up lacks its details, both authorizations and the documents", () => {
+    const fresh = buildNewUnit("IND-070", { name: "New Factory", email: "factory@gmail.com" }, "2026-12-08T00:00:00.000Z");
+    const c = registrationCompleteness(fresh, []);
+    expect(c.complete).toBe(false);
+    expect(of(c, "details")).toEqual(
+      expect.arrayContaining(["ownerName", "address", "area", "misId", "mobile", "hwmAuthNo", "signatoryName", "etpCapacity", "meeCapacity", "maxEffluentGeneration"]),
+    );
+    expect(of(c, "details")).not.toEqual(expect.arrayContaining(["name"]));
+    expect(of(c, "details")).not.toEqual(expect.arrayContaining(["email"]));
+    expect(of(c, "authorisations")).toEqual(["sludge", "salt"]);
+    expect(of(c, "documents")).toEqual(["CTE", "CTO", "AUTHORIZATION"]);
+    // the sludge quantity is reported once, as the authorization, never also as a detail
+    expect(c.missing.some((m) => m.key === "sludgeQuantity")).toBe(false);
+    // every missing detail says which form section to open
+    expect(c.missing.filter((m) => m.group === "details").every((m) => !!m.section)).toBe(true);
+  });
+
+  it("an invalid detail counts as missing, and the Monitoring Body sees a duplicate MIS ID", () => {
+    const c = registrationCompleteness(withSalt({ ownerName: "R. Kumar" }), ALL_DOCS, { misIdTaken: (m) => m === "69197" });
+    expect(c.missing.map((m) => m.key)).toEqual(["ownerName", "misId"]);
+    expect(c.missing.every((m) => m.group === "details" && m.section === "unit")).toBe(true);
   });
 });

@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState, Suspense } from "react";
+import { useEffect, useMemo, useState, Suspense } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import type { ColumnDef } from "@tanstack/react-table";
@@ -11,25 +11,36 @@ import { DataTable } from "@/components/dashboard/data-table";
 import { RegistrationDraftsPanel } from "@/components/dashboard/registration-drafts-panel";
 import { RegistrationDetails } from "@/components/dashboard/registration-details";
 import { RegistrationReviewBlock } from "@/components/dashboard/registration-review-block";
+import { AuthorizationDetails } from "@/components/dashboard/authorization-details";
+import { RegistrationChecklist } from "@/components/dashboard/registration-status";
 import { StatusBadge } from "@/components/shared/status-badge";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { useDataStore } from "@/lib/store/data";
 import { resetUnitPassword } from "@/lib/store/accounts";
-import { registrationStatusOf } from "@/lib/data/registration";
+import { registrationCompleteness, registrationStatusOf, type RegistrationCompleteness } from "@/lib/data/registration";
+import { documentsOnFile, subscribeDocuments } from "@/lib/data/documents";
 import { useRegistrationReviews } from "@/lib/hooks/use-registration-records";
+import { useDocumentsOnFile } from "@/lib/hooks/use-registration-progress";
 import { PASSWORD_RULES, passwordMeetsRules } from "@/lib/password-rules";
-import { REGISTRATION_STATUS_LABELS, type Industry, type RegistrationReview, type RegistrationStatus } from "@/lib/types";
+import { REGISTRATION_STATUS_LABELS, type EtpDocumentType, type Industry, type RegistrationReview, type RegistrationStatus } from "@/lib/types";
 import { formatNumber, formatDate, cn } from "@/lib/utils";
 import { STATUS_COLOR, complianceStatus } from "@/lib/constants";
 
-/** Registration status filters for the table. Drafts are listed in their own panel above it. */
+/**
+ * Registration status filters for the table, and Incomplete: details, an authorization or a
+ * document still missing, whatever the decision. Drafts are listed in their own panel above it.
+ */
 const FILTERS = [
   { key: "all", label: "All" },
   { key: "SUBMITTED", label: "Submitted" },
   { key: "APPROVED", label: "Approved" },
   { key: "REJECTED", label: "Rejected" },
+  { key: "INCOMPLETE", label: "Incomplete" },
 ] as const;
+
+/** A unit's completeness: undefined while its documents load, null if they could not be read. */
+type CompletenessState = RegistrationCompleteness | null | undefined;
 
 export default function IndustriesPage() {
   return (
@@ -65,10 +76,22 @@ function IndustriesView() {
     if (reviews.loaded && !reviews.error) for (const i of industries) c[registrationStatusOf(i, reviews.byUnit[i.id])]++;
     return c;
   }, [industries, reviews]);
-  const filtered = useMemo(
-    () => (filter === "all" || !reviews.loaded || reviews.error ? industries : industries.filter((i) => registrationStatusOf(i, reviews.byUnit[i.id]) === filter)),
-    [industries, reviews, filter],
-  );
+  // Completeness needs each unit's documents on file (read once; an open window reads its unit live).
+  const docsOnFile = useDocumentsOnFile(industries.map((i) => i.id));
+  const completeness = useMemo(() => {
+    const out: Record<string, CompletenessState> = {};
+    for (const i of industries) {
+      const onFile = docsOnFile.byUnit[i.id];
+      const misIdTaken = (m: string) => industries.some((o) => o.id !== i.id && (o.misId ?? "").trim() === m.trim());
+      out[i.id] = onFile === undefined ? undefined : onFile === null ? null : registrationCompleteness(i, onFile, { misIdTaken });
+    }
+    return out;
+  }, [industries, docsOnFile.byUnit]);
+  const incompleteCount = industries.filter((i) => completeness[i.id] && !completeness[i.id]!.complete).length;
+  const filtered = useMemo(() => {
+    if (filter === "INCOMPLETE") return industries.filter((i) => completeness[i.id] && !completeness[i.id]!.complete);
+    return filter === "all" || !reviews.loaded || reviews.error ? industries : industries.filter((i) => registrationStatusOf(i, reviews.byUnit[i.id]) === filter);
+  }, [industries, reviews, filter, completeness]);
 
 
   const counts = useMemo(
@@ -150,6 +173,31 @@ function IndustriesView() {
       },
     },
     {
+      id: "details",
+      header: "Details",
+      accessorFn: (i) => {
+        const c = completeness[i.id];
+        return c ? (c.complete ? "Complete" : "Incomplete") : "";
+      },
+      cell: ({ row }) => {
+        const c = completeness[row.original.id];
+        if (c === undefined) return <span className="text-xs text-muted-foreground">…</span>;
+        if (c === null)
+          return (
+            <span className="text-xs text-muted-foreground" title="Its documents could not be read">
+              —
+            </span>
+          );
+        return c.complete ? (
+          <StatusBadge status="complete" label="Complete" />
+        ) : (
+          <span title={c.missing.map((m) => m.message).join("\n")}>
+            <StatusBadge status="incomplete" label={`Incomplete · ${c.missing.length}`} />
+          </span>
+        );
+      },
+    },
+    {
       accessorKey: "status",
       header: "Status",
       cell: ({ row }) => <StatusBadge status={row.original.status} />,
@@ -223,7 +271,7 @@ function IndustriesView() {
                 )}
               >
                 {f.label}
-                {f.key !== "all" && reviews.loaded && !reviews.error ? ` (${regCounts[f.key]})` : ""}
+                {f.key === "INCOMPLETE" ? ` (${incompleteCount})` : f.key !== "all" && reviews.loaded && !reviews.error ? ` (${regCounts[f.key]})` : ""}
               </button>
             ))}
           </div>
@@ -235,6 +283,8 @@ function IndustriesView() {
         review={selected ? (reviews.byUnit[selected.id] ?? null) : null}
         reviewsLoaded={reviews.loaded}
         reviewsFailed={reviews.error}
+        completeness={selected ? completeness[selected.id] : undefined}
+        onDocs={docsOnFile.update}
         onClose={closeDialog}
       />
     </div>
@@ -255,14 +305,26 @@ function IndustryDialog({
   review,
   reviewsLoaded,
   reviewsFailed,
+  completeness,
+  onDocs,
   onClose,
 }: {
   industry: Industry | null;
   review: RegistrationReview | null;
   reviewsLoaded: boolean;
   reviewsFailed: boolean;
+  completeness: CompletenessState;
+  onDocs: (industryId: string, onFile: EtpDocumentType[]) => void;
   onClose: () => void;
 }) {
+  // The open unit's documents, live: an upload or a removal shows here (and in the list) at once.
+  const unitId = industry?.id ?? null;
+  useEffect(() => {
+    if (!unitId) return;
+    return subscribeDocuments(unitId, (d) => onDocs(unitId, documentsOnFile(d)), () => {});
+  }, [unitId, onDocs]);
+  const status = industry && reviewsLoaded && !reviewsFailed ? registrationStatusOf(industry, review) : null;
+
   return (
     <Dialog open={!!industry} onOpenChange={(o) => !o && onClose()}>
       <DialogContent className="max-h-[90vh] max-w-lg overflow-y-auto">
@@ -271,7 +333,8 @@ function IndustryDialog({
             <DialogHeader>
               <DialogTitle className="font-display text-xl">{industry.name}</DialogTitle>
             </DialogHeader>
-            <RegistrationReviewBlock industry={industry} review={review} loaded={reviewsLoaded} failed={reviewsFailed} />
+            <RegistrationReviewBlock industry={industry} review={review} loaded={reviewsLoaded} failed={reviewsFailed} completeness={completeness} />
+            {status !== "SUBMITTED" ? <CompletenessBox completeness={completeness} /> : null}
             <div className="flex items-center justify-between">
               <div className="space-y-1 text-sm">
                 <p className="text-muted-foreground">Owner</p>
@@ -308,6 +371,7 @@ function IndustryDialog({
                 </div>
               ))}
             </div>
+            <AuthorizationDetails industry={industry} className="p-3 sm:p-4" />
             <div className="flex items-center justify-between rounded-xl border border-border bg-muted/30 p-3 text-sm">
               <span className="text-muted-foreground">Registered</span>
               <span className="font-medium text-foreground">{formatDate(industry.registeredAt, true)}</span>
@@ -349,6 +413,34 @@ function IndustryDialog({
         )}
       </DialogContent>
     </Dialog>
+  );
+}
+
+/**
+ * Whether the unit's registration has every detail, both authorizations and the three documents -
+ * or what it still lacks. (While a registration awaits a decision, the decision block lists it.)
+ */
+function CompletenessBox({ completeness }: { completeness: CompletenessState }) {
+  return (
+    <div data-testid="completeness-box" className="rounded-xl border border-border bg-muted/30 p-3">
+      <div className="flex items-center justify-between gap-2">
+        <p className="text-sm font-medium text-foreground">Details, authorizations &amp; documents</p>
+        {completeness ? (
+          <StatusBadge
+            status={completeness.complete ? "complete" : "incomplete"}
+            label={completeness.complete ? "Complete" : `Incomplete · ${completeness.missing.length}`}
+            className="shrink-0 whitespace-nowrap"
+          />
+        ) : (
+          <span className="shrink-0 text-xs text-muted-foreground">{completeness === null ? "Could not be checked" : "Checking…"}</span>
+        )}
+      </div>
+      {completeness && !completeness.complete ? (
+        <div className="mt-2">
+          <RegistrationChecklist missing={completeness.missing} />
+        </div>
+      ) : null}
+    </div>
   );
 }
 

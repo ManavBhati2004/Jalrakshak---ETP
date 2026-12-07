@@ -31,6 +31,7 @@ import {
   Send,
   BookOpenCheck,
   FileText,
+  FileCheck2,
   Circle,
   type LucideIcon,
 } from "lucide-react";
@@ -66,6 +67,7 @@ const REGISTRY: Record<string, LucideIcon> = {
   Send,
   BookOpenCheck,
   FileText,
+  FileCheck2,
 };
 
 export function Icon({

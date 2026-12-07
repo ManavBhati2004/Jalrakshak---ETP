@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach } from "vitest";
 import { useDataStore } from "./data";
 import { remoteApply, shardByIndustry, type IndustrySlice, type StoreData } from "@/lib/data/firestore-storage";
 import type { Alert } from "@/lib/types";
+import { buildComplianceRecord, buildNewUnit, buildNewUnitSlice } from "@/lib/data/unit-records";
 
 const alert = (id: string, industryId: string, over: Partial<Alert> = {}): Alert =>
   ({
@@ -37,6 +38,21 @@ describe("applyCommittedSlice — a committed transaction lands in place", () =>
     useDataStore.getState().applyCommittedSlice("IND-A", committed);
     const ids = useDataStore.getState().alerts.map((a) => `${a.id}:${a.status}`);
     expect(ids).toEqual(["AL-1:resolved", "AL-2:active", "AL-3:resolved", "AL-4:active", "AL-5:active"]);
+  });
+
+  it("a unit a transaction has just created goes first, with its compliance record; existing units are untouched", () => {
+    const existing = buildNewUnit("IND-B", { name: "Old Unit", email: "old@test.local" }, "2026-12-01T00:00:00.000Z");
+    useDataStore.setState({ industries: [existing], compliance: [buildComplianceRecord(existing)] });
+    const created = buildNewUnitSlice(buildNewUnit("IND-C", { name: "New Factory", email: "new@gmail.com" }, "2026-12-08T00:00:00.000Z"));
+    useDataStore.getState().applyCommittedSlice("IND-C", created);
+    const s = useDataStore.getState();
+    expect(s.industries.map((i) => i.id)).toEqual(["IND-C", "IND-B"]);
+    expect(s.compliance.map((c) => c.industryId)).toEqual(["IND-C", "IND-B"]);
+    expect(s.industries[1]).toBe(existing);
+    // applying it again replaces it in place rather than adding a second copy
+    useDataStore.getState().applyCommittedSlice("IND-C", { ...created, industry: { ...created.industry!, name: "Renamed" } });
+    expect(useDataStore.getState().industries.map((i) => `${i.id}:${i.name}`)).toEqual(["IND-C:Renamed", "IND-B:Old Unit"]);
+    expect(useDataStore.getState().compliance).toHaveLength(2);
   });
 
   it("drops the unit's rows that the commit no longer has", () => {
